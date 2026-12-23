@@ -17,7 +17,7 @@ export async function connect(){
     const timer=setTimeout(()=>{
       if(settled)return;settled=true;
       try{eda.sys_WebSocket.close(socketId);}catch{}
-      reject(Error('7 秒内未完成连接或配对。请先双击“启动本机服务.cmd”，再连接；若服务已启动，请检查外部交互权限及扩展是否为本机最新包。'));
+      reject(Error('7 秒内未完成连接或配对。请先运行 npm run status 启动本机服务，再连接；若服务已启动，请检查外部交互权限及扩展是否为本机最新包。'));
     },7000);
     const finish=()=>{if(settled)return false;settled=true;clearTimeout(timer);resolve();return true;};
     const fail=e=>{if(settled)return;settled=true;clearTimeout(timer);reject(e);};

@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { packageExtension } from '../scripts/build.mjs';
+
 import vm from 'node:vm';
 import JSZip from 'jszip';
-import {root} from '../src/config.mjs';
+
 
 async function fixture(mode='ready'){
- const zip=await JSZip.loadAsync(await fs.readFile(path.join(root,'outputs/lceda-mcp-bridge-0.6.2.eext')));
+ const zip=await JSZip.loadAsync(await packageExtension({port:32179, token:'fixture-only'}));
  const config={},messages=[],ids=[],closed=[];let timeout;
  const eda={sys_Storage:{getExtensionUserConfig:k=>config[k],setExtensionUserConfig:async(k,v)=>{config[k]=v;return true;}},sys_Dialog:{showInformationMessage:s=>messages.push(s)},sys_WebSocket:{close:id=>closed.push(id),send:()=>{},register:(id,url,receive,open)=>{
   ids.push(id);if(mode==='permission')throw Error('外部交互权限未开启');

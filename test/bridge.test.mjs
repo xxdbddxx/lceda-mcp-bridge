@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
@@ -8,7 +9,7 @@ import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {root} from '../src/config.mjs';
 import path from 'node:path';
-import fs from 'node:fs/promises';
+import { packageExtension } from '../scripts/build.mjs';
 import vm from 'node:vm';
 import JSZip from 'jszip';
 function mock(){
@@ -58,7 +59,7 @@ test('安装孔接口拒绝信号过孔，保存失败会报告错误',async()=>
  m.eda.pcb_Document={save:async()=>false};await assert.rejects(execute(m.eda,req('save_document',{documentUuid:'pcb1'}),true),/保存失败/);
 });
 test('写入开关跨独立菜单运行时共享，连接重置为只读',async()=>{
- const zip=await JSZip.loadAsync(await fs.readFile(path.join(root,'outputs/lceda-mcp-bridge-0.6.2.eext')));
+ const zip=await JSZip.loadAsync(await packageExtension({port:32179, token:'fixture-only'}));
  const source=await zip.file('dist/index.js').async('string');const configs={};let receive;const sent=[];
  const eda={...mock().eda,sys_Storage:{getExtensionUserConfig:k=>configs[k],setExtensionUserConfig:async(k,v)=>{configs[k]=v;return true;}},sys_Dialog:{showInformationMessage:()=>{}},sys_WebSocket:{register:(id,url,cb)=>{receive=cb;queueMicrotask(()=>cb({data:JSON.stringify({type:"ready"})}));},close:()=>{},send:(id,s)=>sent.push(JSON.parse(s))}};
  const context=()=>{const c=vm.createContext({eda,setTimeout,clearTimeout});vm.runInContext(source,c);return c.edaEsbuildExportName;};
@@ -77,10 +78,10 @@ test('走线和通孔正确传递网络、铜层及毫米换算',async()=>{
  assert.deepEqual(call,['GND',100,200,10,20]);
 });
 test('实际 eext 包含有效 manifest 和可调用菜单导出',async()=>{
- const zip=await JSZip.loadAsync(await fs.readFile(path.join(root,'outputs/lceda-mcp-bridge-0.6.2.eext')));
+ const zip=await JSZip.loadAsync(await packageExtension({port:32179, token:'fixture-only'}));
  assert.deepEqual(Object.keys(zip.files).filter(k=>!zip.files[k].dir).sort(),['CHANGELOG.md','README.md','dist/index.js','extension.json','images/logo.png']);
  const manifest=JSON.parse(await zip.file('extension.json').async('string'));
- assert.equal(manifest.version,'0.6.2');assert.ok(Array.isArray(manifest.keywords));assert.equal(typeof manifest.repository.type,'string');assert.ok(zip.file(manifest.images.logo.replace(/^\.\//,'')));assert.deepEqual(manifest.dependentExtensions,{});
+ assert.equal(manifest.version,pkg.version);assert.ok(Array.isArray(manifest.keywords));assert.equal(typeof manifest.repository.type,'string');assert.ok(zip.file(manifest.images.logo.replace(/^\.\//,'')));assert.deepEqual(manifest.dependentExtensions,{});
  const ctx=vm.createContext({});vm.runInContext(await zip.file('dist/index.js').async('string'),ctx);
  for(const menu of manifest.headerMenus.pcb[0].menuItems)assert.equal(typeof ctx.edaEsbuildExportName[menu.registerFn],'function');
 });
