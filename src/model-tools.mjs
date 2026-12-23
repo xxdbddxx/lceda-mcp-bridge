@@ -3,11 +3,13 @@ import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
 import { evaluateRules } from './core/rules.mjs';
+import { createEditPlan, verifyEditOutcome } from './core/edit-guard.mjs';
 import { bridgeSnapshot } from './adapters/bridge.mjs';
 import { officialCli } from './adapters/official-cli.mjs';
 
 export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   let saved;
+  let savedPlan;
   const sessionId = z.string().min(1);
   function register(name, description, inputSchema, fn, idempotentHint = true) {
     server.registerTool(name, { description, inputSchema,
@@ -48,6 +50,38 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   const page = {handle:z.string().uuid(),documentUuid:z.string().min(1),
     offset:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(100).default(20)};
   const layer = z.number().int().positive();
+  register('pcb_edit_plan_create','基于冻结模型创建只读改版计划，替换上次计划。仅记录备份信息，可选采集原生 DRC 基线。',
+    {handle:page.handle,documentUuid:page.documentUuid,allowedNets:z.array(z.string().min(1)).min(1),
+      allowedLayers:z.array(layer).min(1).optional(),allowViaChanges:z.boolean().default(false),
+      requireBackup:z.boolean().default(true),backupPath:z.string().min(1).optional(),
+      backupSha256:z.string().regex(/^[a-f\d]{64}$/i).optional(),sessionId:sessionId.optional(),
+      includeNativeDrc:z.boolean().default(false)},
+    async args => {
+      const model = frozen(args);
+      if (args.includeNativeDrc && !args.sessionId) throw Error('SESSION_REQUIRED_FOR_DRC');
+      const {allowedNets,allowedLayers,allowViaChanges,requireBackup,backupPath,backupSha256} = args;
+      const plan = createEditPlan(model,{allowedNets,allowedLayers,allowViaChanges,requireBackup,backupPath,backupSha256});
+      const beforeDrc = args.includeNativeDrc ? await cli.drc(args.sessionId,args.documentUuid) : undefined;
+      const planHandle = randomUUID();
+      savedPlan = {handle:planHandle,plan,beforeDrc};
+      const {schema,documentUuid,beforeFingerprint,backup,scope,baseline} = plan;
+      return {planHandle,schema,documentUuid,beforeFingerprint,backup,scope,
+        baseline:{topologySummary:baseline.topologySummary,rulesSummary:baseline.rulesSummary,drcTotal:beforeDrc?.total ?? null}};
+    }, false);
+  register('pcb_edit_plan_verify','对照改版计划验证新冻结模型，可选复查原生 DRC。仅报告结果，不执行修改或回滚。',
+    {planHandle:z.string().uuid(),afterHandle:z.string().uuid(),documentUuid:page.documentUuid,
+      sessionId:sessionId.optional(),runNativeDrc:z.boolean().default(false)},
+    async args => {
+      if (!savedPlan || savedPlan.handle !== args.planHandle || savedPlan.plan.documentUuid !== args.documentUuid)
+        throw Error('STALE_OR_MISMATCHED_PLAN');
+      const {plan,beforeDrc} = savedPlan;
+      const afterModel = frozen({handle:args.afterHandle,documentUuid:args.documentUuid});
+      if (!args.runNativeDrc) return verifyEditOutcome(plan,afterModel);
+      if (!beforeDrc || !args.sessionId) throw Error('DRC_BASELINE_OR_SESSION_REQUIRED');
+      const afterDrc = await cli.drc(args.sessionId,args.documentUuid);
+      return verifyEditOutcome(plan,afterModel,{beforeDrc:{total:beforeDrc.total,items:beforeDrc.items},
+        afterDrc:{total:afterDrc.total,items:afterDrc.items}});
+    });
   const analysis = {...page,copperLayerIds:z.array(layer).min(1).optional(),multiLayerId:layer.optional(),
     toleranceMm:z.number().finite().nonnegative().optional(),net:z.string().min(1).optional()};
   const threshold = z.number().finite().positive().optional();

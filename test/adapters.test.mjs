@@ -49,6 +49,35 @@ test('the fixed editor reader uses separate arguments and catches active-tab cha
   eda.pcb_Net.getAllNetsName = async () => { tab = 'new'; return []; };
   await assert.rejects(cli.snapshot('s','d'), /PCB_CHANGED/);
 });
+test('native DRC guards the active PCB, rejects incomplete checks and sorts before truncation', async () => {
+  let tabId = 't';
+  const eda = {dmt_SelectControl:{getCurrentDocumentInfo:async () => ({uuid:'d',documentType:3,tabId})}};
+  const cli = mock(args => Function('eda','__CLI__',args[args.indexOf('--code')+1])(
+    eda,{args:JSON.parse(args[args.indexOf('--args')+1])}));
+  const read = () => cli.drc('s','d');
+  await assert.rejects(read(),/DRC_UNSUPPORTED/);
+  const result = {state:'failed',failedItems:0,totalCount:3,groups:[{name:'Z',count:'2'},{name:'A',count:1}],
+    violations:[{type:'Z',description:'gap'},'B',{ruleName:'A',message:'hole'}]};
+  eda.pcb_Drc = {checkDetailed:async options => {
+    assert.deepEqual(options,{includeGroups:true});
+    return result;
+  }};
+  assert.deepEqual(await read(),{documentUuid:'d',state:'failed',total:3,groups:[{name:'A',count:1},{name:'Z',count:2}],
+    items:['A: hole','B','Z: gap'],itemsTruncated:false});
+  result.violations = [...Array(200).fill('Z'),'A'];
+  result.totalCount = 201;
+  const capped = await read();
+  assert.deepEqual([capped.items.length,capped.items[0],capped.itemsTruncated],[200,'A',true]);
+  Object.assign(result,{state:'passed',totalCount:0,groups:null,violations:null});
+  assert.deepEqual((await read()).items,[]);
+  result.failedItems = 1;
+  await assert.rejects(read(),/DRC_INCOMPLETE/);
+  result.failedItems = 0;
+  for (result.state of ['checking','notChecked','incomplete']) await assert.rejects(read(),/DRC_INCOMPLETE/);
+  eda.pcb_Drc.checkDetailed = async () => { tabId = 'other'; return result; };
+  await assert.rejects(read(),/PCB_CHANGED/);
+  await assert.rejects(mock(() => ({documentUuid:'x'})).drc('s','d'),/PCB_MISMATCH/);
+});
 function bridge(page, document = () => ({uuid:'d',documentType:3})) {
   return bridgeSnapshot(async (method,args) => {
     assert.equal(args.documentUuid, 'd');

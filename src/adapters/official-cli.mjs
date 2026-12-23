@@ -46,6 +46,14 @@ async function readActive(eda, args) {
       throw Error('PCB_CHANGED');
   };
   guard(start);
+  if (args.mode === 'drc') {
+    if (typeof eda.pcb_Drc?.checkDetailed !== 'function') throw Error('DRC_UNSUPPORTED');
+    const res = await eda.pcb_Drc.checkDetailed({includeGroups:true});
+    guard(await info());
+    return {documentUuid:start.uuid,state:res?.state,totalCount:res?.totalCount,failedItems:res?.failedItems,
+      groups:Array.isArray(res?.groups) ? res.groups : [],
+      violations:Array.isArray(res?.violations) ? res.violations : []};
+  }
   const board = { rawUnits: 'mil', copperLayers: await eda.pcb_Layer.getTheNumberOfCopperLayers() };
   if (typeof eda.pcb_Layer.getAllLayers === 'function') {
     const layers = await eda.pcb_Layer.getAllLayers();
@@ -101,6 +109,24 @@ export function officialCli(runCommand = execute) {
     doctor, sessions,
     async document(sessionId) {
       return documentSchema.nullable().parse(await invoke(sessionId, {}));
+    },
+    async drc(sessionId, documentUuid) {
+      id.parse(documentUuid);
+      const result = await invoke(sessionId,{documentUuid,mode:'drc'});
+      if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
+      if (!['passed','failed'].includes(result.state) || result.failedItems !== 0) throw Error('DRC_INCOMPLETE');
+      const {totalCount,groups,violations} = z.object({
+        totalCount:z.number().int().nonnegative(),
+        groups:z.array(z.object({name:z.unknown(),count:z.coerce.number().int().nonnegative().default(0)})),
+        violations:z.array(z.union([z.string(),z.record(z.unknown())])),
+      }).parse(result);
+      return {documentUuid,state:result.state,total:totalCount,
+        groups:groups.map(g => ({name:String(g.name ?? ''),count:g.count}))
+          .sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+        items:violations.map(v => typeof v === 'string' ? v :
+          String(v.ruleName ?? v.type ?? v.name ?? 'drc') + ': ' +
+          String(v.message ?? v.description ?? v.detail ?? JSON.stringify(v))).sort().slice(0,200),
+        itemsTruncated:violations.length > 200};
     },
     async snapshot(sessionId, documentUuid) {
       id.parse(documentUuid);

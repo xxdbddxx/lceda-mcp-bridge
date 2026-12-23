@@ -8,6 +8,7 @@ const cli = officialCli();
 async function inspect([action, ...args]) {
   if (action === 'doctor' && !args.length) return cli.doctor();
   if (action === 'sessions' && !args.length) return cli.sessions();
+  if (action === 'drc' && args.length === 2) return cli.drc(...args);
   if (action === 'document' && args.length === 1) return cli.document(args[0]);
   if (['summary','model','snapshot'].includes(action) && args.length === 2) {
     const raw = await cli.snapshot(...args);
@@ -23,7 +24,7 @@ async function inspect([action, ...args]) {
     const topology = analyzeTopology(model);
     return {board:modelPage(model),topology,rules:evaluateRules(model,{topologyResult:topology})};
   }
-  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | summary|model|snapshot SID UUID | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID');
+  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID');
 }
 
 try {

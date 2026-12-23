@@ -8,19 +8,58 @@ function setup() {
   const tools = new Map();
   const raw = { ...doc,nets:['A','B'],components:[],board:{rawUnits:'mil',copperLayers:2,
     lines:[],pads:[],vias:[],arcs:[],polylines:[],pours:[],regions:[],fills:[]} };
-  const server = {registerTool:(name,meta,fn) => tools.set(name,fn)};
+  const server = {registerTool:(name,meta,fn) => tools.set(name,args => fn(z.object(meta.inputSchema).parse(args)))};
   const cli = {snapshot:async () => raw, doctor:async () => ({connected:false})};
   const bridge = async method => ({
     document:{document:{uuid:'pcb',documentType:3}}, board_geometry:raw.board,
     routing_geometry:raw.board,nets:raw.nets,layout_geometry:{offset:0,total:0,components:[]},
   })[method];
   registerModelTools(server,bridge,cli);
-  return { raw, call:async (name,args) => {
+  return { raw, cli, call:async (name,args) => {
     const value = await tools.get(name)(args);
     if (value.isError) throw Error(value.content[0].text);
     return JSON.parse(value.content[0].text);
   }};
 }
+test('edit plans survive recapture, enforce scope and compare native DRC baselines', async () => {
+  const {raw,cli,call} = setup();
+  const line = (primitiveId,startX,startY,endX,endY,net = 'A') =>
+    ({primitiveId,startX,startY,endX,endY,net,layer:1,lineWidth:10,primitiveLock:false});
+  const other = line('d',0,300,200,300,'B');
+  raw.board.lines = [line('a',0,0,0,40),line('b',0,40,200,40),line('c',200,40,200,0),other];
+  const capture = async () => (await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'})).handle;
+  const handle = await capture();
+  const create = args => call('pcb_edit_plan_create',{...doc,handle,allowedNets:['A'],allowedLayers:[1],...args});
+  const verify = (planHandle,afterHandle,args) => call('pcb_edit_plan_verify',{...doc,planHandle,afterHandle,...args});
+  await assert.rejects(create(),/BACKUP_REQUIRED/);
+  const backupPath = 'original.epro2';
+  await assert.rejects(create({backupPath,includeNativeDrc:true}),/SESSION_REQUIRED_FOR_DRC/);
+  const first = await create({backupPath});
+  assert.equal(first.baseline.drcTotal,null);
+  const native = {runNativeDrc:true,sessionId:'s'};
+  await assert.rejects(verify(first.planHandle,handle,native),/DRC_BASELINE_OR_SESSION_REQUIRED/);
+  let total = 0;
+  cli.drc = async (sid,uuid) => {
+    assert.deepEqual([sid,uuid],['s','pcb']);
+    return {total,items:total ? ['gap'] : []};
+  };
+  const {planHandle,baseline} = await create({backupPath,includeNativeDrc:true,sessionId:'s'});
+  assert.equal(baseline.drcTotal,0);
+  await assert.rejects(verify(first.planHandle,handle),/STALE_OR_MISMATCHED_PLAN/);
+  await assert.rejects(verify(planHandle,handle,{runNativeDrc:true}),/DRC_BASELINE_OR_SESSION_REQUIRED/);
+  assert.equal((await verify(planHandle,await capture())).verdict,'NO_OP');
+  raw.board.lines = [line('straight',0,0,200,0),other];
+  const after = await capture();
+  assert.equal((await verify(planHandle,after,native)).verdict,'PASS');
+  total++;
+  const regression = await verify(planHandle,after,native);
+  assert.equal(regression.verdict,'ROLLBACK_REQUIRED');
+  assert.ok(regression.violations.some(v => v.code === 'NATIVE_DRC_REGRESSION'));
+  other.endX++;
+  const outside = await verify(planHandle,await capture());
+  assert.equal(outside.verdict,'ROLLBACK_REQUIRED');
+  assert.ok(outside.violations.some(v => v.code === 'OUT_OF_SCOPE_NET_CHANGE'));
+});
 test('CLI and bridge produce the same summary, stale handles fail and pages stay frozen', async () => {
   const {call,raw} = setup();
   const cli = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
