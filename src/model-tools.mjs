@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
 import { evaluateRules } from './core/rules.mjs';
+import { planTrackRepairs } from './core/repair.mjs';
+import { executeTrackEdit } from './core/edit-executor.mjs';
 import { createEditPlan, verifyEditOutcome } from './core/edit-guard.mjs';
 import { bridgeSnapshot } from './adapters/bridge.mjs';
 import { officialCli } from './adapters/official-cli.mjs';
@@ -11,9 +13,9 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   let saved;
   let savedPlan;
   const sessionId = z.string().min(1);
-  function register(name, description, inputSchema, fn, idempotentHint = true) {
+  function register(name, description, inputSchema, fn, idempotentHint = true, destructiveHint = false) {
     server.registerTool(name, { description, inputSchema,
-      annotations:{ readOnlyHint:true, destructiveHint:false, idempotentHint, openWorldHint:false } },
+      annotations:{ readOnlyHint:!destructiveHint, destructiveHint, idempotentHint, openWorldHint:false } },
     async args => {
       try {
         return { content:[{type:'text', text:JSON.stringify(await fn(args))}] };
@@ -86,6 +88,33 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
     toleranceMm:z.number().finite().nonnegative().optional(),net:z.string().min(1).optional()};
   const threshold = z.number().finite().positive().optional();
   const ids = z.array(z.string()).optional();
+  const exceptions = z.object({exemptNets:ids,thermalPadIds:ids,exemptViaIds:ids}).strict().optional();
+  register('pcb_repair_plan','基于冻结模型规划修线，返回毫米单位的候选补丁，不写入画布。',
+    {handle:page.handle,documentUuid:page.documentUuid,allowedNets:z.array(z.string().min(1)).optional(),
+      clearanceMm:threshold,chamferMm:z.number().finite().nonnegative().optional(),maxChamferMm:threshold,exceptions},
+    args => planTrackRepairs(frozen(args),{allowedNets:args.allowedNets,clearanceMm:args.clearanceMm,
+      chamferMm:args.chamferMm,ruleOptions:{maxChamferMm:args.maxChamferMm,exceptions:args.exceptions}}));
+  const point = z.tuple([z.number().finite(),z.number().finite()]);
+  register('pcb_track_edit_apply','按改版计划预览毫米走线补丁。仅 apply=true 写入指定 CLI 会话，默认不保存。',
+    {planHandle:page.handle,documentUuid:page.documentUuid,sessionId:sessionId.optional(),
+      patch:z.object({deleteLineIds:z.array(z.string().min(1)),addLines:z.array(z.object({
+        net:z.string().min(1),layer,start:point,end:point,width:z.number().finite().positive()}).strict())}).strict(),
+      apply:z.boolean().default(false),save:z.boolean().default(false),runNativeDrc:z.boolean().default(false)},
+    async ({planHandle,documentUuid,sessionId,patch,apply,save,runNativeDrc}) => {
+      if (!savedPlan || savedPlan.handle !== planHandle || savedPlan.plan.documentUuid !== documentUuid)
+        throw Error('STALE_OR_MISMATCHED_PLAN');
+      const {plan,beforeDrc} = savedPlan;
+      if (apply !== true) return executeTrackEdit({plan,patch,apply:false});
+      if (!sessionId) throw Error('SESSION_REQUIRED_FOR_APPLY');
+      let model;
+      const result = await executeTrackEdit({plan,patch,apply,save,runNativeDrc,beforeDrc,
+        readSnapshot:async () => (model = boardModel(await cli.snapshot(sessionId,documentUuid))),
+        applyPatch:p => cli.applyTrackPatch(sessionId,documentUuid,p),
+        readDrc:() => cli.drc(sessionId,documentUuid)});
+      if (!result.applied) return result;
+      saved = {handle:randomUUID(),model};
+      return {...result,afterHandle:saved.handle};
+    }, false, true);
   function paginate(rows,{offset = 0,limit = 20}) {
     const items = rows.slice(offset,offset+limit);
     const end = offset+items.length;
@@ -110,7 +139,7 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   register('pcb_model_rules','对冻结快照执行走线与制造规则检查，分页返回命中项及豁免记录。',
     {...analysis,maxChamferMm:threshold,staircaseMinSegments:z.number().int().min(2).optional(),
       staircaseMaxSegmentMm:threshold,detourMinExcessMm:threshold,
-      exceptions:z.object({exemptNets:ids,thermalPadIds:ids,exemptViaIds:ids}).strict().optional(),
+      exceptions,
       ruleId:z.enum(['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD']).optional(),
       category:z.enum(['style','manufacturing']).optional()},
     args => {

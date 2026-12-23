@@ -158,3 +158,36 @@ test('opaque and exempted previews are capped at 50 after filtering', async () =
   const r = await rules({exceptions:{exemptNets:['A'],exemptViaIds:['v']},ruleId:'LONG_DIAGONAL_TRUNK'});
   assert.deepEqual([r.exemptedTotal,r.exempted.length,r.exemptedTruncated],[51,50,true]);
 });
+
+test('repair planning and guarded execution refresh the frozen model only after writing', async () => {
+  const {raw,cli,call} = setup();
+  raw.board.lines = [{primitiveId:'a',net:'A',layer:1,lineWidth:10,primitiveLock:false,
+    startX:0,startY:0,endX:40,endY:40}];
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  const repair = args => call('pcb_repair_plan',{...doc,handle,...args});
+  assert.equal((await repair({exceptions:{exemptNets:['A']}})).summary.totalTargetFindings,0);
+  const {combinedPatch:patch} = await repair();
+  const {planHandle} = await call('pcb_edit_plan_create',{...doc,handle,allowedNets:['A'],backupPath:'a.epro2'});
+  const edit = args => call('pcb_track_edit_apply',{...doc,planHandle,patch,...args});
+  let writes = 0;
+  cli.applyTrackPatch = async (sid,uuid,p) => {
+    writes++;
+    assert.deepEqual([sid,uuid,p.save,p.deleteLineIds],['s','pcb',false,['a']]);
+    raw.board.lines = p.addLines.map(({net,layer,start,end,width},i) => ({
+      primitiveId:'new'+i,net,layer,lineWidth:width/0.0254,primitiveLock:false,
+      startX:start[0]/0.0254,startY:start[1]/0.0254,endX:end[0]/0.0254,endY:end[1]/0.0254}));
+    return {ok:true};
+  };
+  await assert.rejects(edit({planHandle:handle}),/STALE_OR_MISMATCHED_PLAN/);
+  assert.equal((await edit()).status,'PREVIEW_READY');
+  await assert.rejects(edit({apply:true}),/SESSION_REQUIRED_FOR_APPLY/);
+  const apply = {apply:true,sessionId:'s'};
+  const blocked = await edit({...apply,patch:{...patch,addLines:[{...patch.addLines[0],net:'B'}]}});
+  assert.equal(blocked.status,'BLOCKED');
+  assert.equal(writes,0);
+  const result = await edit(apply);
+  assert.equal(result.status,'PASS');
+  assert.equal(writes,1);
+  await assert.rejects(repair(),/STALE_OR_MISMATCHED_MODEL/);
+  assert.equal((await repair({handle:result.afterHandle})).summary.totalTargetFindings,0);
+});
