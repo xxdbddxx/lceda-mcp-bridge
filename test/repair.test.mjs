@@ -93,3 +93,137 @@ test('deterministic selection, overlapping diagnoses, exceptions and validation'
     {chamferMm:NaN},{ruleOptions:{maxChamferMm:0.2}},{ruleOptions:{copperLayerIds:[]}}])
     assert.throws(() => planTrackRepairs(m,o),/INVALID_REPAIR_OPTIONS/);
 });
+
+const mil = mm => mm/0.0254;
+const rect = (x,y,w,h) => ['R',...[x,y,w,h].map(mil)];
+
+test('0.5 mm pitch rotated pads leave a precise narrow channel', () => {
+  for (const shape of ['RECT','OVAL','ELLIPSE']) {
+    const m = board([[0,0],[4,2]]);
+    m.pads = [-0.25,0.25].map(y => ({...pad(1.5,y),id:'p'+y,layer:1,rotationDeg:90,
+      shapeRawMil:[shape,mil(0.2),mil(2)]}));
+    const options = {clearanceMm:0.1};
+    const r = planTrackRepairs(m,options);
+    assert.equal(r.proposals[0].candidateIndex,1);
+    assert.deepEqual(r.combinedPatch.addLines[0].end[1],0);
+    assert.equal(evaluateRules(patched(m,r.combinedPatch)).findings.length,0);
+    m.pads[0].y += 0.001;
+    assert.equal(planTrackRepairs(m,options).proposals[0].candidateIndex,2);
+  }
+});
+
+test('stadium shoulders extend beyond an ellipse but clear rectangular corners', () => {
+  const m = board([[0,0],[3,2]]);
+  const p = {...pad(-0.9,0.4),shapeRawMil:['OVAL',mil(2),mil(0.4)]};
+  m.pads.push(p);
+  assert.equal(planTrackRepairs(m).skipped[0].reason,'CLEARANCE_CONFLICT');
+  p.shapeRawMil[0] = 'ELLIPSE';
+  assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,1);
+  p.y = 0.445;
+  p.shapeRawMil[0] = 'OVAL';
+  assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,1);
+  p.shapeRawMil[0] = 'RECT';
+  assert.equal(planTrackRepairs(m).skipped[0].reason,'CLEARANCE_CONFLICT');
+});
+
+test('blocked L corners use a monotone horizontal Z with two short chamfers', () => {
+  const m = board([[0,0],[3,2]]);
+  m.vias = [via(3,0),via(0,2)];
+  const r = planTrackRepairs(m);
+  assert.deepEqual(r,planTrackRepairs(m));
+  const lines = r.combinedPatch.addLines;
+  assert.equal(r.proposals[0].candidateIndex,3);
+  assert.equal(lines.length,5);
+  for (const [i,{start:[x,y],end:[u,v]}] of lines.entries()) {
+    assert.ok(x <= u && y <= v);
+    if (i%2) {
+      assert.ok(Math.abs((u-x)-(v-y)) < 1e-12);
+      assert.ok(Math.abs(Math.hypot(u-x,v-y)-0.3) < 1e-12);
+    } else assert.ok(i === 2 ? x === u : y === v);
+    for (const p of m.vias) assert.ok(Math.hypot(Math.max(x-p.x,p.x-u,0),Math.max(y-p.y,p.y-v,0)) >= 0.35);
+  }
+  assert.equal(evaluateRules(patched(m,r.combinedPatch)).findings.length,0);
+});
+
+test('bounded A* crosses staggered gates with off-grid endpoints and no simple Z', () => {
+  const m = board([[0,0],[4.1,3.1]]);
+  m.rawMil.regions = [[2,-3,0.1,4],[2,2.1,0.1,4],[-3,1.5,4,0.1],[3,1.5,4,0.1]]
+    .map((args,i) => ({primitiveId:'gate'+i,path:rect(...args),ruleTypes:[5]}));
+  const r = planTrackRepairs(m);
+  const lines = r.combinedPatch.addLines;
+  assert.deepEqual(lines[0].start,[0,0]);
+  assert.deepEqual(lines.at(-1).end,[4.1,3.1]);
+  assert.ok(lines.length >= 4);
+  assert.equal(evaluateRules(patched(m,r.combinedPatch)).findings.length,0);
+});
+
+test('outline, keepout, solid fill, thick polyline and arc block the first route', () => {
+  for (const [kind,data] of [
+    ['polylines',{layer:11,path:['M',40,-10,'L',40,10]}],
+    ['regions',{ruleTypes:[5],polygon:{polygon:rect(1,-0.1,0.2,0.2)}}],
+    ['fills',{complexPolygon:{polygon:rect(1,-0.1,0.2,0.2)}}],
+    ['polylines',{lineWidth:10,points:[{x:40,y:12},{x:60,y:12}]}],
+    ['arcs',{startX:40,startY:12,endX:60,endY:12,referenceX:50,referenceY:2,lineWidth:2}]
+  ]) {
+    const m = board([[0,0],[3,2]]);
+    m.rawMil[kind].push({primitiveId:'wall',layer:1,net:'B',...data});
+    assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,2,kind);
+    m.rawMil[kind][0].layer = 2;
+    assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,1);
+  }
+});
+
+test('solid interiors and full barriers refuse repairs, exemptions are respected', () => {
+  for (const kind of ['regions','fills','polylines']) {
+    const m = board();
+    const barrier = {primitiveId:'barrier',layer:kind === 'polylines' ? 11 : 1,
+      path:kind === 'polylines' ? [20,-200,20,200] : rect(-2,-2,5,5)};
+    m.rawMil[kind].push(barrier);
+    assert.equal(planTrackRepairs(m).skipped[0].reason,'CLEARANCE_CONFLICT');
+    if (kind === 'regions') barrier.ruleTypes = [2];
+    else if (kind === 'fills') barrier.net = 'A';
+    else barrier.layer = 2;
+    assert.equal(planTrackRepairs(m).proposals.length,1);
+  }
+});
+
+test('unknown pads are local and pours only flag affected layers', () => {
+  const m = board();
+  m.pads.push({...pad(20,20),shapeRawMil:['POLYGON',[]]});
+  const pour = {primitiveId:'pour',layer:2,net:'B',path:rect(-5,-5,10,10)};
+  m.rawMil.pours.push(pour);
+  assert.equal(planTrackRepairs(m).pourRebuildRecommended,false);
+  pour.layer = 1;
+  const r = planTrackRepairs(m);
+  assert.equal(r.pourRebuildRecommended,true);
+  assert.equal(r.proposals[0].pourRebuildRecommended,true);
+  assert.equal(r.coverageComplete,false);
+  m.pads[0].x = m.pads[0].y = 0;
+  assert.equal(planTrackRepairs(m).pourRebuildRecommended,false);
+  assert.equal(planTrackRepairs(m).skipped[0].reason,'CLEARANCE_CONFLICT');
+});
+
+test('grid configuration requires finite positive numbers', () => {
+  for (const key of ['gridStepMm','searchMarginMm']) for (const value of [0,-1,NaN,Infinity,'1'])
+    assert.throws(() => planTrackRepairs(board(),{[key]:value}),/INVALID_REPAIR_OPTIONS/);
+});
+
+test('later nets avoid accepted traces and can cross removed traces', () => {
+  for (const [start,end,expected] of [[[6,0.5],[2,-1],2],[[1,2],[3,3.5],1]]) {
+    const m = board([[0,0],[4,4]]);
+    m.lines.push({...m.lines[0],id:'other',net:'B',start,end});
+    const before = structuredClone(m);
+    const r = planTrackRepairs(m);
+    assert.deepEqual(r.proposals.map(p => [p.net,p.candidateIndex]),[['A',1],['B',expected]]);
+    assert.deepEqual(m,before);
+    assert.equal(evaluateRules(patched(m,r.combinedPatch)).findings.length,0);
+  }
+});
+
+test('a forced nonmonotone detour cannot replace a redundant detour', () => {
+  const m = board([[0,0],[0,2],[4,2],[4,0]]);
+  m.rawMil.fills.push({primitiveId:'wall',layer:1,net:'B',path:rect(1,-1,2,2)});
+  const r = planTrackRepairs(m);
+  assert.equal(r.skipped[0].reason,'CLEARANCE_CONFLICT');
+  assert.equal(r.proposals.length,0);
+});
