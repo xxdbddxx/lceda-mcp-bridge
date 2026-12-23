@@ -81,3 +81,27 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 - 扩展使用旧版 RPC，器件按 20 个一页采集。原生 CLI 与扩展在不同客户端版本上的可用性需分别验证。
 
 参考 [官方 CLI](https://github.com/easyeda/easyeda-client-cli)、[文件夹工程说明](https://github.com/easyeda/easyeda-eprj3-format)。
+
+## 第三阶段补充
+
+### 受控局部改线
+
+当前 MCP 共注册 38 个工具。开篇的只读说明适用于采集工具。改线分两步进行。
+
+- `pcb_repair_plan` 只读生成长斜线、短段阶梯和冗余绕行的修复建议及合并补丁。
+- `pcb_track_edit_apply` 默认 `apply: false`，预览删增数量、影响范围和长度变化。显式设置 `apply: true` 后，执行器检查授权网络、铜层、锁定线段和基线指纹，通过后才写入并回读复验。`ROLLBACK_REQUIRED` 表示需要恢复，评测脚本会另行调用恢复函数并核对目录摘要。
+
+### 离线解析
+
+运行 `node src/inspect.mjs epcb2 <FILE.epcb2>`。解析器 `src/core/eprj3-parser.mjs` 按文档 UUID 隔离记录，优先保留较大 ticket，同票按 client 排序归并，处理记录删除与文档删除。对器件明确引用的 FOOTPRINT，将封装焊盘实例化到板上坐标。
+
+### 公开量化评测
+
+~~~sh
+node src/benchmark-matrix.mjs
+node src/benchmark-matrix.mjs --markdown
+~~~
+
+两条命令分别输出 JSON 和 Markdown。七个合成场景共用本地文件模拟器，无需启动 EDA。`raw-cli` 和 `diff-only` 使用预编写补丁，后者另做事后线段 ID 差异比对。`pcbilot-guarded` 自动规划合法修复。三种模式均修好 3/3，受控模式另拦截 2/2、恢复 2/2，四项失败场景最终摘要均与初始一致。断网通过丢失线段模拟，DRC 增量 +2 由回调注入。报告中的 `after` 取自恢复前。
+
+规模测试每器件两焊盘、一网三段线，每两网一孔，每百网一处长斜线。100、300、1000 器件的模型 JSON 实测分别为 88,787、270,449、909,249 字节。模型达到 32 MiB 时建议分块，此估算不含 CLI 封装。计时从建模到修复规划，规则评估复用拓扑结果，规划器包含自身复核。耗时与堆用量差值随运行环境和垃圾回收变化，未测峰值内存或在线采集延迟。
