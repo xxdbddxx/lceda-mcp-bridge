@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 const mm=value=>value*0.0254;
 const mil=value=>value/0.0254;
 function component(c){return {primitiveId:c.getState_PrimitiveId(),designator:c.getState_Designator(),name:c.getState_Name(),xMm:mm(c.getState_X()),yMm:mm(c.getState_Y()),rotation:c.getState_Rotation(),layer:c.getState_Layer(),locked:c.getState_PrimitiveLock(),pads:c.getState_Pads()};}
@@ -6,7 +7,7 @@ export async function execute(eda,request,writeEnabled){
   function fresh(){if(!Number.isFinite(deadline)||Date.now()>deadline)throw Error('请求过期，未执行后续操作');}
   async function guard(){fresh();const d=await eda.dmt_SelectControl.getCurrentDocumentInfo();fresh();if(d?.uuid!==a.documentUuid||d?.documentType!==3)throw Error('当前 PCB 与请求文档不一致');return d;}
   fresh();
-  if(method==='document')return {document:await eda.dmt_SelectControl.getCurrentDocumentInfo(),writeEnabled,units:'mm',bridgeVersion:'0.6.3'};
+  if(method==='document')return {document:await eda.dmt_SelectControl.getCurrentDocumentInfo(),writeEnabled,units:'mm',bridgeVersion:pkg.version};
   await guard();
   if(method==='delete_outline'||method==='delete_region'){
     const api=method==='delete_outline'?eda.pcb_PrimitivePolyline:eda.pcb_PrimitiveRegion;

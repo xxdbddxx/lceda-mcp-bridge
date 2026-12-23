@@ -13,7 +13,7 @@ Object.assign(manifest,{version:pkg.version,repository:{type:'git',url:''},keywo
 const result=await build({entryPoints:[path.join(root,'extension/index.js')],bundle:true,write:false,format:'iife',globalName:'edaEsbuildExportName',platform:'browser',minify:false,define:{BRIDGE_URL:JSON.stringify(`ws://127.0.0.1:${cfg.port}/eda`),BRIDGE_TOKEN:JSON.stringify(cfg.token)}});
 const zip=new JSZip();zip.file('extension.json',JSON.stringify(manifest,null,2));zip.file('dist/index.js',result.outputFiles[0].contents);
 zip.file('README.md',await fs.readFile(path.join(root,'extension/README.md')));
-zip.file('CHANGELOG.md','## 0.6.3\n新增 add_region：创建顶/底层矩形规则区域（如铺铜禁止区），默认预览、需开启写入并回读。\n\n## 0.6.2\n安装孔按ID原生修改；板框与安装孔须用保存工程核实，避免缓存假象；增加失效规则区和旧板框清理。\n');
+zip.file('CHANGELOG.md','## 0.7.0\n增加官方 CLI 只读接入和 PCB 模型分页。扩展原有读写权限保持不变。\n\n## 0.6.3\n新增 add_region：创建顶/底层矩形规则区域（如铺铜禁止区），默认预览、需开启写入并回读。\n\n## 0.6.2\n安装孔按ID原生修改；板框与安装孔须用保存工程核实，避免缓存假象；增加失效规则区和旧板框清理。\n');
 // Small native PNG icon: blue tile with a white bridge. No external asset needed.
 const crc32=b=>{let c=0xffffffff;for(const n of b){c^=n;for(let k=0;k<8;k++)c=(c>>>1)^((c&1)?0xedb88320:0);}return (c^0xffffffff)>>>0;};
 const chunk=(type,data)=>{const t=Buffer.from(type),len=Buffer.alloc(4),crc=Buffer.alloc(4);len.writeUInt32BE(data.length);crc.writeUInt32BE(crc32(Buffer.concat([t,data])));return Buffer.concat([len,t,data,crc]);};

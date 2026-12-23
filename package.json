@@ -1,6 +1,6 @@
 {
   "name": "lceda-mcp-bridge",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "description": "Local EasyEDA Pro extension and MCP bridge",
   "scripts": {
     "build": "node scripts/build.mjs",

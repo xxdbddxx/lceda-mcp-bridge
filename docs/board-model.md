@@ -1,0 +1,60 @@
+# 只读采集与 PCB 模型 v1
+
+适用于 Node.js 24.14 或更新的 24.x。新工具只读取编辑器中的当前 PCB，不新建、打开、切换、保存或关闭工程。已有扩展写入工具的权限机制不变。
+
+## 快速验证
+
+在项目根目录安装依赖后，使用专业版桌面客户端打开一块允许读取的样板并选中 PCB 页。CLI 路径默认来自 PATH 的 lceda-pro，国际版或自定义安装请将环境变量 LCEDA_CLI 设为可信的可执行文件绝对路径。CLI 通道无需安装本项目的 .eext。
+
+```powershell
+node src/inspect.mjs doctor
+node src/inspect.mjs sessions
+# 把下面的值替换为本次查询所得，避免误选其他窗口。
+$sid = 'SESSION_ID'
+node src/inspect.mjs document $sid
+$pcb = 'PCB_UUID'
+node src/inspect.mjs summary $sid $pcb
+node src/verify-live.mjs $sid $pcb
+```
+
+预期 doctor 返回 connected、versionMatch、resultChannel 三项 true。sessions 省略路径、标题和已关闭会话。document 为 null 时未选中图页，PCB 的 documentType 为 3。summary 返回分项数量、铜层数和工程声明中未见的网络。verify-live 会直接读一次，再通过独立 MCP 进程读一次并逐页比较，执行期间请暂停编辑。两次读数使用相同适配器和模型，验证范围是传输及分页一致性。
+
+```powershell
+# 可选。快照含工程数据，保存到忽略目录并妥善保管。
+New-Item -ItemType Directory -Force work | Out-Null
+node src/inspect.mjs snapshot $sid $pcb > work/raw.json
+node src/inspect.mjs offline work/raw.json
+node src/inspect.mjs model $sid $pcb > work/model.json
+```
+
+offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 review-cli.mjs 比较采集包内的 board 字段，两种完整文件均不能直接传给它。快照只用于分析，恢复工程仍需完整原生备份。
+
+## MCP 调用顺序
+
+1. 官方通道用 eda_cli_status 选择 sessionId，eda_cli_document 确认 uuid。扩展通道用 eda_status 和 eda_document，须先导入并连接扩展。
+2. 调用 pcb_model_capture。官方通道传 {"source":"cli","sessionId":"SESSION_ID","documentUuid":"PCB_UUID"}。扩展通道传 {"source":"bridge","documentUuid":"PCB_UUID"}。两者不自动切换。
+3. 向 pcb_model_page 传 {"handle":"CAPTURE_HANDLE","documentUuid":"PCB_UUID","section":"pads","limit":20,"offset":0}。按 next 继续读取直到 null。limit 范围 1 至 100。
+4. 每个 MCP 进程仅保留最近一次成功采集。请串行采集。再次成功采集后旧句柄失效，重启会清空。读取页只返回当时的数据。不要将模型句柄传给 pcb_review_compare。
+
+## 数据约定
+
+| 字段 | 内容 |
+|---|---|
+| schema、documentUuid、copperLayers | lceda.board/v1、活动文档 UUID、铜层数 |
+| components | 器件 ID、位号、中心坐标、角度、层、锁定状态、padIds |
+| pads | 以板级焊盘为准，每个 ID 一条。componentId 为空时未匹配器件。number 保留字符串 |
+| lines | 直线段，保留原层号、网络、锁定、宽度及起止点。未按铜层过滤 |
+| vias | 通孔等 via 图元，含外径、孔径、viaType 和盲孔规则名。无网孔不自动归类为信号过孔 |
+| nets、undeclaredNets | 声明及观察到的非空网名并集，后者列出仅在图元中发现的名字 |
+| rawMil | arcs、polylines、pours、fills、regions 的原生记录。页接口直接按这五个名称查询 |
+
+长度默认 mm，旋转单位为度，保留原坐标轴。1 mil = 0.0254 mm。shapeRawMil、holeRawMil 和 rawMil 中的几何沿用原生 mil，分页时以 sectionUnits 为准。模型保留 ID 并排序，重复 ID、悬空焊盘引用、缺失集合及不支持的输入会报错。采集是多次查询，不能检测同一文档内所有并发修改。记录没有物理叠层、完整异形焊盘、封装障碍、重建铜皮等全部信息，不能据此直接判断连通、阻抗、载流或可制造性。
+
+## 兼容性与诊断
+
+- 官方文档给出的最低 CLI 版本为 4.1.70。本次实测桌面版 4.1.128，使用其 open、session list、invoke 接口。其他版本先以本机 --help 和 doc api 为准。
+- CLI_NOT_FOUND 检查可执行文件。CLI_NOT_READY 检查桌面服务和版本。SESSION_NOT_ALIVE 或 STALE_OR_MISMATCHED_MODEL 时重新查询会话及文档。CLI_FAILURE 先查看客户端状态，避免盲目重试。
+- 不接受来自 MCP 的任意代码、脚本路径或启动参数。内置只读脚本与参数分开传递。invoke 预算 30 秒，子进程上限 35 秒、单路输出上限 32 MiB。超时不保证编辑器内代码立即停止。
+- 扩展使用旧版 RPC，器件按 20 个一页采集。原生 CLI 与扩展在不同客户端版本上的可用性需分别验证。
+
+参考 [官方 CLI](https://github.com/easyeda/easyeda-client-cli)、[文件夹工程说明](https://github.com/easyeda/easyeda-eprj3-format)。
