@@ -9,6 +9,61 @@ const mock = (invoke, health = healthy) => officialCli(async args => JSON.string
   value: args[0] === 'doctor' ? health : args[0] === 'session'
     ? [alive, {...alive,sessionId:'old',status:'closed'}] : await invoke(args) }));
 
+const track = {net:'A',layer:1,start:[2.54,-1.27],end:[0,5.08],width:0.254};
+const patch = {allowedNets:['A'],allowedLayers:[1],deleteLineIds:['a','b'],addLines:[track]};
+function trackEditor(target = {},ok = true,created = {primitiveId:'new'}) {
+  const calls = [], line = {primitiveId:'a',net:'A',layer:1,primitiveLock:false};
+  const doc = {uuid:'d',documentType:3,parentProjectUuid:'p',tabId:'tab'};
+  const eda = {dmt_SelectControl:{getCurrentDocumentInfo:async () => ({...doc})},
+    pcb_PrimitiveLine:{
+      getAll:async () => [line,{...line,primitiveId:'b',...target}],
+      delete:async ids => { calls.push(['delete',ids]); return ok; },
+      create:async (...args) => { calls.push(['create',...args]); return created; },
+    },pcb_Document:{save:async () => calls.push(['save'])}};
+  const cli = mock(args => Function('eda','__CLI__',args[args.indexOf('--code')+1])(
+    eda,{args:JSON.parse(args[args.indexOf('--args')+1])}));
+  return {calls,cli,doc};
+}
+
+test('track patch converts mm to mil and saves only on request', async () => {
+  for (const save of [undefined,false,true]) {
+    const {cli,calls} = trackEditor();
+    assert.deepEqual(await cli.applyTrackPatch('s','d',{...patch,save}),
+      {documentUuid:'d',deletedCount:2,createdLineIds:['new'],saved:save ?? false});
+    assert.deepEqual(calls,[['delete',['a','b']],['create','A',1,100,-50,0,200,10,false],...(save ? [['save']] : [])]);
+  }
+});
+
+test('all delete targets must pass before any write', async () => {
+  for (const target of [{primitiveLock:true},{net:'B'},{layer:2},{primitiveId:'other'}]) {
+    const {cli,calls} = trackEditor(target);
+    await assert.rejects(cli.applyTrackPatch('s','d',patch),/DELETE_TARGET_REJECTED/);
+    assert.deepEqual(calls,[]);
+  }
+  const {cli,calls,doc} = trackEditor();
+  doc.uuid = 'other';
+  await assert.rejects(cli.applyTrackPatch('s','d',patch),/PCB_CHANGED/);
+  assert.deepEqual(calls,[]);
+});
+
+test('invalid patches never reach the CLI', async () => {
+  let commands = 0;
+  const cli = officialCli(async () => { commands++; });
+  for (const changes of [{allowedLayers:[]},{allowedLayers:undefined},{mode:'other'},{save:1},
+    {deleteLineIds:[],addLines:[]},...[{net:'B'},{layer:2},{end:track.start},{width:0},{width:Infinity},
+      {start:[NaN,0]},{extra:true}].map(change => ({addLines:[{...track,...change}]}))])
+    await assert.rejects(cli.applyTrackPatch('s','d',{...patch,...changes}));
+  assert.equal(commands,0);
+});
+
+test('failed writes stop without retry or save', async () => {
+  for (const ok of [false,true]) {
+    const {cli,calls} = trackEditor({},ok,null);
+    await assert.rejects(cli.applyTrackPatch('s','d',{...patch,save:true}),ok ? /CREATE_FAILED/ : /DELETE_FAILED/);
+    assert.deepEqual(calls.map(c => c[0]),ok ? ['delete','create'] : ['delete']);
+  }
+});
+
 test('CLI hides project paths, excludes closed sessions and never picks a default', async () => {
   const cli = mock(() => null);
   assert.deepEqual(await cli.sessions(), [{ sessionId:'s', status:'alive', headless:true, origin:'cli' }]);

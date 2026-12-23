@@ -12,6 +12,16 @@ const sessionSchema = z.object({
   sessionId: id, status: z.string(), origin: z.string(), headless: z.boolean(),
 });
 const documentSchema = z.object({ uuid: id, documentType: z.number().int() });
+const layerId = z.number().int().positive();
+const mm = z.number().finite().refine(v => Number.isFinite(v/0.0254));
+const point = z.tuple([mm,mm]);
+const patchSchema = z.object({
+  allowedNets:z.array(z.string().min(1)).min(1),allowedLayers:z.array(layerId).min(1),
+  deleteLineIds:z.array(z.string().min(1)).default([]),
+  addLines:z.array(z.object({net:z.string().min(1),layer:layerId,start:point,end:point,
+    width:mm.refine(v => v > 0)}).strict()).default([]),
+  save:z.boolean().default(false),
+}).strict();
 
 async function execute(args) {
   const binary = process.env.LCEDA_CLI || 'lceda-pro';
@@ -36,7 +46,7 @@ async function execute(args) {
 }
 
 // Serialized verbatim into the editor. Never interpolate input or accept JS from MCP.
-async function readActive(eda, args) {
+async function invokeActive(eda, args) {
   const info = () => eda.dmt_SelectControl.getCurrentDocumentInfo();
   const start = await info();
   if (!args.documentUuid) return start ? { uuid: start.uuid, documentType: start.documentType } : null;
@@ -46,6 +56,34 @@ async function readActive(eda, args) {
       throw Error('PCB_CHANGED');
   };
   guard(start);
+  if (args.mode === 'patchTracks') {
+    const lines = eda.pcb_PrimitiveLine;
+    if (args.deleteLineIds.length) {
+      const byId = new Map((await lines.getAll()).map(l => [l.primitiveId,l]));
+      for (const id of args.deleteLineIds) {
+        const line = byId.get(id);
+        if (!line || line.primitiveLock || !args.allowedNets.includes(line.net) ||
+            !args.allowedLayers.includes(line.layer)) throw Error('DELETE_TARGET_REJECTED');
+      }
+      guard(await info());
+      const ok = await lines.delete(args.deleteLineIds);
+      if (ok === false) throw Error('DELETE_FAILED');
+    }
+    const createdLineIds = [];
+    for (const l of args.addLines) {
+      guard(await info());
+      const line = await lines.create(l.net,l.layer,l.startXMil,l.startYMil,l.endXMil,l.endYMil,l.widthMil,false);
+      const id = line?.primitiveId ?? line?.getState_PrimitiveId?.();
+      if (!id) throw Error('CREATE_FAILED');
+      createdLineIds.push(id);
+    }
+    if (args.save) {
+      guard(await info());
+      await eda.pcb_Document.save();
+    }
+    guard(await info());
+    return {documentUuid:start.uuid,deletedCount:args.deleteLineIds.length,createdLineIds,saved:args.save};
+  }
   if (args.mode === 'drc') {
     if (typeof eda.pcb_Drc?.checkDetailed !== 'function') throw Error('DRC_UNSUPPORTED');
     const res = await eda.pcb_Drc.checkDetailed({includeGroups:true});
@@ -103,10 +141,23 @@ export function officialCli(runCommand = execute) {
       throw Error('CLI_NOT_READY');
     if (!(await sessions()).some(s => s.sessionId === sessionId)) throw Error('SESSION_NOT_ALIVE');
     return command('invoke', '--session', sessionId, '--timeout', '30000',
-      '--code', 'return (' + readActive.toString() + ')(eda, __CLI__.args)', '--args', JSON.stringify(args));
+      '--code', 'return (' + invokeActive.toString() + ')(eda, __CLI__.args)', '--args', JSON.stringify(args));
   }
   return {
     doctor, sessions,
+    async applyTrackPatch(sessionId,documentUuid,patch) {
+      id.parse(documentUuid);
+      const data = patchSchema.parse(patch);
+      if (!(data.deleteLineIds.length || data.addLines.length) ||
+          data.addLines.some(l => !data.allowedNets.includes(l.net) || !data.allowedLayers.includes(l.layer) ||
+            (l.start[0] === l.end[0] && l.start[1] === l.end[1]))) throw Error('PATCH_OUT_OF_SCOPE');
+      const addLines = data.addLines.map(({net,layer,start,end,width}) => ({net,layer,
+        startXMil:start[0]/0.0254,startYMil:start[1]/0.0254,endXMil:end[0]/0.0254,endYMil:end[1]/0.0254,
+        widthMil:width/0.0254}));
+      const result = await invoke(sessionId,{documentUuid,mode:'patchTracks',...data,addLines});
+      if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
+      return result;
+    },
     async document(sessionId) {
       return documentSchema.nullable().parse(await invoke(sessionId, {}));
     },
