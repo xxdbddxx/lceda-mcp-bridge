@@ -1,0 +1,106 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { z } from 'zod';
+
+const run = promisify(execFile);
+const id = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+const doctorSchema = z.object({
+  connected: z.boolean(), bridgeVersion: z.string().nullable(),
+  versionMatch: z.boolean().nullable(), resultChannel: z.boolean().nullable(),
+});
+const sessionSchema = z.object({
+  sessionId: id, status: z.string(), origin: z.string(), headless: z.boolean(),
+});
+const documentSchema = z.object({ uuid: id, documentType: z.number().int() });
+
+async function execute(args) {
+  const binary = process.env.LCEDA_CLI || 'lceda-pro';
+  try {
+    const result = await run(binary, args, {
+      windowsHide: true, timeout: 35000, maxBuffer: 32 * 1024 * 1024, shell: false,
+    });
+    return result.stdout;
+  } catch (err) {
+    // Node's default error includes the entire command and possibly board data.
+    if (err.code === 'ENOENT') throw Error('CLI_NOT_FOUND: set LCEDA_CLI');
+    if (err.killed || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+      throw Error('CLI_TIMEOUT_OR_OUTPUT_LIMIT');
+    if (err.stdout) {
+      try {
+        const result = JSON.parse(err.stdout);
+        if (result.ok === false) return err.stdout;
+      } catch { /* fall through */ }
+    }
+    throw Error('CLI_PROCESS_FAILED');
+  }
+}
+
+// Serialized verbatim into the editor. Never interpolate input or accept JS from MCP.
+async function readActive(eda, args) {
+  const info = () => eda.dmt_SelectControl.getCurrentDocumentInfo();
+  const start = await info();
+  if (!args.documentUuid) return start ? { uuid: start.uuid, documentType: start.documentType } : null;
+  const guard = d => {
+    if (d?.documentType !== 3 || d.uuid !== args.documentUuid ||
+        d.parentProjectUuid !== start.parentProjectUuid || d.tabId !== start.tabId)
+      throw Error('PCB_CHANGED');
+  };
+  guard(start);
+  const board = { rawUnits: 'mil', copperLayers: await eda.pcb_Layer.getTheNumberOfCopperLayers() };
+  for (const [key, name] of Object.entries({
+    lines: 'Line', vias: 'Via', pads: 'Pad', arcs: 'Arc', polylines: 'Polyline',
+    pours: 'Pour', fills: 'Fill', regions: 'Region',
+  })) board[key] = await eda['pcb_Primitive' + name].getAll();
+  const nets = await eda.pcb_Net.getAllNetsName();
+  const components = [];
+  for (const c of await eda.pcb_PrimitiveComponent.getAll()) {
+    const primitiveId = c.getState_PrimitiveId();
+    const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId);
+    components.push({
+      primitiveId, designator: c.getState_Designator(), layer: c.getState_Layer(),
+      xMm: c.getState_X() * 0.0254, yMm: c.getState_Y() * 0.0254,
+      rotation: c.getState_Rotation(), locked: c.getState_PrimitiveLock(),
+      pinsRawMil: pins.map(p => ({ primitiveId: p.getState_PrimitiveId() })),
+    });
+  }
+  guard(await info());
+  return { documentUuid: start.uuid, board, nets, components };
+}
+
+export function officialCli(runCommand = execute) {
+  async function command(...args) {
+    const stdout = await runCommand(args);
+    let result;
+    try { result = JSON.parse(stdout.trim()); }
+    catch { throw Error('CLI_INVALID_JSON'); }
+    if (result?.ok !== true || !Object.hasOwn(result, 'value')) {
+      const code = result?.error?.code;
+      throw Error('CLI_FAILURE: ' + (/^[A-Z0-9_]+$/.test(code) ? code : 'INVALID_RESPONSE'));
+    }
+    return result.value;
+  }
+  const doctor = async () => doctorSchema.parse(await command('doctor'));
+  const sessions = async () => z.array(sessionSchema).parse(await command('session', 'list'))
+    .filter(s => s.status === 'alive');
+  async function invoke(sessionId, args) {
+    id.parse(sessionId);
+    const health = await doctor();
+    if (!health.connected || health.versionMatch !== true || health.resultChannel !== true)
+      throw Error('CLI_NOT_READY');
+    if (!(await sessions()).some(s => s.sessionId === sessionId)) throw Error('SESSION_NOT_ALIVE');
+    return command('invoke', '--session', sessionId, '--timeout', '30000',
+      '--code', 'return (' + readActive.toString() + ')(eda, __CLI__.args)', '--args', JSON.stringify(args));
+  }
+  return {
+    doctor, sessions,
+    async document(sessionId) {
+      return documentSchema.nullable().parse(await invoke(sessionId, {}));
+    },
+    async snapshot(sessionId, documentUuid) {
+      id.parse(documentUuid);
+      const result = await invoke(sessionId, { documentUuid });
+      if (result?.documentUuid !== documentUuid || !result.board) throw Error('PCB_MISMATCH');
+      return result;
+    },
+  };
+}
