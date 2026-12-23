@@ -1,0 +1,19 @@
+node_modules/
+.local/
+outputs/
+dist/
+work/
+
+# Local boards, generated packages and per-board automation
+AGENTS.md
+*.eext
+*.epro2
+*.eprj*
+.env*
+*.log
+/scripts/*
+!/scripts/build.mjs
+!/scripts/status.mjs
+!/scripts/routing-path.mjs
+!/scripts/routing-axis-path.mjs
+!/scripts/routing-vias.mjs
