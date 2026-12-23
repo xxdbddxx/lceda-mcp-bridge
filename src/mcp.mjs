@@ -1,3 +1,4 @@
+import { reviewSession } from './review-session.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -40,4 +41,25 @@ tool('pcb_modify_pour','修改匹配网络/层的未锁定覆铜边框为矩形�
 tool('pcb_delete_pour','删除匹配网络/层的未锁定覆铜边框；先保留快照，之后回读填充和 DRC。',targetPour,'delete_pour',true);
 tool('pcb_rebuild_pour','调用 EDA 原生 API 重建单个匹配的未锁定覆铜区域；默认预览，结果未知时不要重试。',targetPour,'rebuild_pour',true);
 tool('pcb_add_region','创建顶/底层矩形规则区域(mm)，如铺铜禁止区(ruleTypes:[7])；规则类型 2禁器件 5禁走线 6禁填充 7禁铺铜 8禁内电层 9遵循区域规则。铺铜禁止区需重建铺铜后生效。先保留快照。',{...apply,layer:z.union([z.literal(1),z.literal(2)]),xMm:mm,topYMm:mm,widthMm:z.number().positive().max(10000),heightMm:z.number().positive().max(10000),ruleTypes:z.array(z.number().int()).min(1),name:z.string().max(128).optional()},'add_region',true);
+const session = reviewSession(async documentUuid => {
+  await ensureBroker();
+  return (await rpc('/rpc', { method: 'board_geometry', args: { documentUuid } })).result;
+});
+for (const [name, description, schema, run] of [
+  ['pcb_review_capture', '只读记录当前 PCB 线段与过孔，预先指定允许变更的网络。替换当前进程的旧基线，不能用于恢复工程。',
+    { ...doc, allowedNets: z.array(z.string().min(1)).default([]) }, session.capture],
+  ['pcb_review_compare', '只读比较已记录范围与实时 PCB。BLOCK 表示发现越界变化，工具不会拦截写入、撤销操作或替代 DRC。',
+    { ...doc, handle: z.string().uuid() }, session.compare],
+]) {
+  server.registerTool(name, { description, inputSchema: schema,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: run === session.compare, openWorldHint: false } },
+  async args => {
+    try {
+      return { content: [{ type: 'text', text: JSON.stringify(await run(args)) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: 'text', text: error.message }] };
+    }
+  });
+}
+
 await server.connect(new StdioServerTransport());
