@@ -25,6 +25,37 @@ codex mcp add lceda -- node (Resolve-Path ./src/mcp.mjs).Path
 
 4. 依次查询 eda_status、eda_document、pcb_components。将当前 PCB UUID 作为 documentUuid 传给板级工具。
 
+## 限定改板范围
+
+要检查一次 LED 改线有没有影响其他网络，可以在同一个 MCP 进程中执行以下步骤。
+
+1. 调用 pcb_review_capture，传入当前 documentUuid 和 allowedNets 数组，例如 ["LED"]。默认没有任何可变更网络。保留返回的 handle。
+2. 在 EDA 中完成修改。工具不自动执行写入。
+3. 调用 pcb_review_compare，传入原 documentUuid 和 handle。比较使用记录时的网络范围。新建记录会替换旧记录，重启进程后记录失效。
+
+BLOCK 表示发现范围外改动、锁定组几何变化或铜层数量变化。IN_SCOPE 仅表示本次所检查的几何变化在允许范围内。结果不会阻止写入，也不能用于还原文件。请先保存原生工程备份。
+
+### 离线复核
+
+将 pcb_board_geometry 的两次结果分别保存为原始 JSON，单位为 mil。离线使用时自行确认两份数据来自同一块板。
+
+```sh
+node src/review-cli.mjs before.json after.json LED
+node --test test/review.test.mjs test/review-session.test.mjs
+```
+
+命令行比较退出码为 0（符合范围）、2（发现越界）或 1（输入或运行错误）。测试无需登录 EDA。
+
+| 可复现测试 | 预期结果 |
+|---|---|
+| 反向并拆分水平、垂直及精确 45° 线段 | 无变化 |
+| 仅允许 SIG 缩短 50 mil | IN_SCOPE，长度减少 1.27 mm |
+| 无授权时等长平移、改线宽、过孔移动 | BLOCK |
+| 已允许的网络中删除锁定线，或变更铜层数 | BLOCK |
+| 在其他文档使用原有记录 | 报错，拒绝比较 |
+
+按网络、锁定状态分组，直线以层、线宽、方向和端点事件比较。sampleMil 列出部分变化事件，坐标单位为 mil。其他角度按整段比较，浮点舍入或重新分段可能产生额外差异。报告不覆盖弧线、折线对象、元件、焊盘、铜皮、阻焊及电气连通。允许某网络意味着该网络全部未锁定直线和过孔都在范围内。读数来自多次 API 查询，请勿在采集期间并发编辑。
+
 ## 能力与限制
 
 - 查询器件、网络、图层、走线、铺铜及规则区域，运行原生 DRC。
