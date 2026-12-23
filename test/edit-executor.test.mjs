@@ -100,3 +100,63 @@ test('lost connectivity and native DRC regressions identify the rollback target'
     assert.deepEqual(result.outcome.violations.map(v => v.code),[code]);
   }
 });
+
+async function transaction({total = 1,model = after,restored = before,autoRollback = true,error} = {}) {
+  const events = [], snapshots = [before,model,restored], patchResult = {commandGroupId:'g'};
+  const result = await executeTrackEdit({plan,patch,apply:true,save:true,autoRollback,runNativeDrc:true,
+    beforeDrc:{total:0},readSnapshot:async () => {
+      await Promise.resolve();
+      events.push('snapshot');
+      return snapshots.shift();
+    },
+    applyPatch:async p => { assert.equal(p.save,false); events.push('patch'); return patchResult; },
+    readDrc:async () => { events.push('drc'); return {total}; },
+    saveDocument:async () => { events.push('save'); return {saved:true}; },
+    rollbackPatch:async r => {
+      events.push('undo');
+      assert.equal(r,patchResult);
+      if (error) throw error;
+      return {method:'undoLastCommandGroup'};
+    }});
+  assert.deepEqual(events.splice(0,4),['snapshot','patch','snapshot','drc']);
+  return {result,events};
+}
+
+test('deferred save follows serial verification for PASS and NO_OP', async () => {
+  for (const [model,status] of [[after,'PASS'],[before,'NO_OP']]) {
+    const {result,events} = await transaction({total:0,model});
+    assert.equal(result.status,status);
+    assert.equal(result.saved,true);
+    assert.deepEqual(events,['save']);
+  }
+});
+
+test('DRC regression undoes without saving and verifies baseline', async () => {
+  const {result,events} = await transaction();
+  assert.deepEqual(events,['undo','snapshot']);
+  assert.deepEqual([result.status,result.applied,result.rolledBack,result.rollbackVerified,result.saved],
+    ['ROLLED_BACK',true,true,true,false]);
+  assert.equal(result.rollbackInfo.method,'undoLastCommandGroup');
+  assert.equal(result.outcome.verdict,'ROLLBACK_REQUIRED');
+});
+
+test('undo failure or wrong restored snapshot requires offline restore', async () => {
+  for (const [args,reason] of [[{error:Error('undo rejected')},'undo rejected'],
+    [{restored:after},'ROLLBACK_FINGERPRINT_MISMATCH'],
+    [{restored:{...before,documentUuid:'other'}},'ROLLBACK_DOCUMENT_MISMATCH']]) {
+    const {result,events} = await transaction(args);
+    assert.deepEqual(events,args.error ? ['undo'] : ['undo','snapshot']);
+    assert.deepEqual([result.status,result.applied,result.rolledBack,result.rollbackVerified,result.saved],
+      ['DISK_RESTORE_REQUIRED',true,false,false,false]);
+    assert.equal(result.rollbackError,reason);
+    assert.equal(result.outcome.rollbackTarget,options.backupPath);
+  }
+});
+
+test('autoRollback must be boolean and disabling it leaves rollback pending', async () => {
+  await assert.rejects(transaction({autoRollback:1}),/INVALID_EDIT_OPTIONS/);
+  const {result,events} = await transaction({autoRollback:false});
+  assert.deepEqual(events,[]);
+  assert.equal(result.status,'ROLLBACK_REQUIRED');
+  assert.equal(result.saved,false);
+});

@@ -99,19 +99,22 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
     {planHandle:page.handle,documentUuid:page.documentUuid,sessionId:sessionId.optional(),
       patch:z.object({deleteLineIds:z.array(z.string().min(1)),addLines:z.array(z.object({
         net:z.string().min(1),layer,start:point,end:point,width:z.number().finite().positive()}).strict())}).strict(),
-      apply:z.boolean().default(false),save:z.boolean().default(false),runNativeDrc:z.boolean().default(false)},
-    async ({planHandle,documentUuid,sessionId,patch,apply,save,runNativeDrc}) => {
+      apply:z.boolean().default(false),save:z.boolean().default(false),autoRollback:z.boolean().default(true),
+      runNativeDrc:z.boolean().default(false)},
+    async ({planHandle,documentUuid,sessionId,patch,apply,save,autoRollback,runNativeDrc}) => {
       if (!savedPlan || savedPlan.handle !== planHandle || savedPlan.plan.documentUuid !== documentUuid)
         throw Error('STALE_OR_MISMATCHED_PLAN');
       const {plan,beforeDrc} = savedPlan;
       if (apply !== true) return executeTrackEdit({plan,patch,apply:false});
       if (!sessionId) throw Error('SESSION_REQUIRED_FOR_APPLY');
       let model;
-      const result = await executeTrackEdit({plan,patch,apply,save,runNativeDrc,beforeDrc,
+      const result = await executeTrackEdit({plan,patch,apply,save,autoRollback,runNativeDrc,beforeDrc,
         readSnapshot:async () => (model = boardModel(await cli.snapshot(sessionId,documentUuid))),
         applyPatch:p => cli.applyTrackPatch(sessionId,documentUuid,p),
+        rollbackPatch:r => cli.undoTrackPatch(sessionId,documentUuid,r),
+        saveDocument:() => cli.saveDocument(sessionId,documentUuid),
         readDrc:() => cli.drc(sessionId,documentUuid)});
-      if (!result.applied) return result;
+      if (!result.applied || result.status === 'DISK_RESTORE_REQUIRED') return result;
       saved = {handle:randomUUID(),model};
       return {...result,afterHandle:saved.handle};
     }, false, true);

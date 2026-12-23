@@ -11,8 +11,9 @@ const mock = (invoke, health = healthy) => officialCli(async args => JSON.string
 
 const track = {net:'A',layer:1,start:[2.54,-1.27],end:[0,5.08],width:0.254};
 const patch = {allowedNets:['A'],allowedLayers:[1],deleteLineIds:['a','b'],addLines:[track]};
+const original = {net:'A',layer:1,startX:1.25,startY:-2,endX:3,endY:4,lineWidth:8};
 function trackEditor(target = {},ok = true,created = {primitiveId:'new'}) {
-  const calls = [], line = {primitiveId:'a',net:'A',layer:1,primitiveLock:false};
+  const calls = [], line = {primitiveId:'a',...original,primitiveLock:false};
   const doc = {uuid:'d',documentType:3,parentProjectUuid:'p',tabId:'tab'};
   const eda = {dmt_SelectControl:{getCurrentDocumentInfo:async () => ({...doc})},
     pcb_PrimitiveLine:{
@@ -22,14 +23,15 @@ function trackEditor(target = {},ok = true,created = {primitiveId:'new'}) {
     },pcb_Document:{save:async () => calls.push(['save'])}};
   const cli = mock(args => Function('eda','__CLI__',args[args.indexOf('--code')+1])(
     eda,{args:JSON.parse(args[args.indexOf('--args')+1])}));
-  return {calls,cli,doc};
+  return {calls,cli,doc,eda};
 }
 
 test('track patch converts mm to mil and saves only on request', async () => {
   for (const save of [undefined,false,true]) {
     const {cli,calls} = trackEditor();
     assert.deepEqual(await cli.applyTrackPatch('s','d',{...patch,save}),
-      {documentUuid:'d',deletedCount:2,createdLineIds:['new'],saved:save ?? false});
+      {documentUuid:'d',deletedCount:2,createdLineIds:['new'],deletedLinesMil:[original,original],
+        commandGroupId:null,saved:save ?? false});
     assert.deepEqual(calls,[['delete',['a','b']],['create','A',1,100,-50,0,200,10,false],...(save ? [['save']] : [])]);
   }
 });
@@ -156,4 +158,62 @@ test('extension rejects stalled pagination, count changes and mismatched project
   let seq = 0;
   await assert.rejects(bridge(() => ({offset:0,total:0,components:[]}),
     () => ({uuid:'d',documentType:3,parentProjectUuid:String(seq++)})), /PCB_CHANGED/);
+});
+
+test('track command group commits once or rolls back while preserving the write error', async () => {
+  for (const failure of ['none','create','commit','begin']) {
+    const {cli,eda,calls} = trackEditor();
+    Object.assign(eda.pcb_Document,{
+      beginCommandGroup:async name => {
+        assert.equal(name,'pcbilot-track-patch');
+        calls.push(['begin']);
+        return {groupId:failure === 'begin' ? ' ' : 'g'};
+      },
+      commitCommandGroup:async id => { calls.push(['commit',id]); return failure !== 'commit'; },
+      rollbackCommandGroup:async id => { calls.push(['rollback',id]); throw Error('secondary'); },
+    });
+    const error = Error('second create failed');
+    const create = eda.pcb_PrimitiveLine.create;
+    let count = 0;
+    eda.pcb_PrimitiveLine.create = async (...args) => {
+      if (++count === 2 && failure === 'create') throw error;
+      return create(...args);
+    };
+    const write = cli.applyTrackPatch('s','d',{...patch,addLines:[track,track],save:true});
+    if (failure === 'none') {
+      assert.equal((await write).commandGroupId,'g');
+      assert.deepEqual(calls.slice(-2),[['commit','g'],['save']]);
+    } else {
+      await assert.rejects(write,failure === 'create' ? e => e === error :
+        failure === 'begin' ? /COMMAND_GROUP_FAILED/ : /COMMAND_GROUP_COMMIT_FAILED/);
+      if (failure === 'begin') assert.deepEqual(calls,[['begin']]);
+      else assert.deepEqual(calls.at(-1),['rollback','g']);
+      assert.ok(!calls.some(([name]) => name === 'save'));
+    }
+    assert.equal(calls[0][0],'begin');
+  }
+});
+
+test('undo prefers native history and otherwise recreates original mil geometry', async () => {
+  const {cli,eda,calls} = trackEditor({startX:7});
+  const result = await cli.applyTrackPatch('s','d',patch);
+  calls.length = 0;
+  eda.pcb_Document.undoLastCommandGroup = async () => { calls.push(['undo']); return true; };
+  assert.deepEqual(await cli.undoTrackPatch('s','d',result),{documentUuid:'d',method:'undoLastCommandGroup'});
+  eda.pcb_Document.undoLastCommandGroup = async () => false;
+  await assert.rejects(cli.undoTrackPatch('s','d',result),/UNDO_FAILED/);
+  delete eda.pcb_Document.undoLastCommandGroup;
+  await assert.rejects(cli.undoTrackPatch('s','d'),/UNDO_UNSUPPORTED/);
+  assert.deepEqual(await cli.undoTrackPatch('s','d',result),{documentUuid:'d',method:'inversePatch'});
+  assert.deepEqual(calls,[['undo'],['delete',['new']],['create','A',1,1.25,-2,3,4,8,false],
+    ['create','A',1,7,-2,3,4,8,false]]);
+});
+
+test('save checks active PCB before and after writing', async () => {
+  const {cli,eda,calls,doc} = trackEditor();
+  assert.deepEqual(await cli.saveDocument('s','d'),{documentUuid:'d',saved:true});
+  await assert.rejects(cli.saveDocument('s','other'),/PCB_CHANGED/);
+  assert.deepEqual(calls,[['save']]);
+  eda.pcb_Document.save = async () => { doc.tabId = 'switched'; };
+  await assert.rejects(cli.saveDocument('s','d'),/PCB_CHANGED/);
 });

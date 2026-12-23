@@ -22,9 +22,9 @@ function validatePlan(plan) {
 }
 
 export async function executeTrackEdit({plan,patch = {},apply = false,save = false,runNativeDrc = false,
-  beforeDrc,readSnapshot,applyPatch,readDrc,ruleOptions} = {}) {
+  autoRollback = true,rollbackPatch,saveDocument,beforeDrc,readSnapshot,applyPatch,readDrc,ruleOptions} = {}) {
   const model = validatePlan(plan);
-  if (![apply,save,runNativeDrc].every(v => typeof v === 'boolean')) throw Error('INVALID_EDIT_OPTIONS');
+  if (![apply,save,runNativeDrc,autoRollback].every(v => typeof v === 'boolean')) throw Error('INVALID_EDIT_OPTIONS');
   const {allowedNets,allowedLayers} = plan.scope;
   const effectiveLayers = allowedLayers ?? model.copperLayerIds ??
     Array.from({length:model.copperLayers},(_,i) => i < 2 ? i+1 : i+13);
@@ -73,8 +73,30 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
     block('BASELINE_DRIFT',fingerprint);
     return result;
   }
-  const patchResult = await applyPatch({allowedNets,allowedLayers:effectiveLayers,deleteLineIds,addLines,save});
-  const [after,afterDrc] = await Promise.all([readSnapshot(),runNativeDrc ? readDrc() : undefined]);
+  const deferred = typeof saveDocument === 'function';
+  const patchResult = await applyPatch({allowedNets,allowedLayers:effectiveLayers,deleteLineIds,addLines,
+    save:deferred ? false : save});
+  const after = await readSnapshot();
+  const afterDrc = runNativeDrc ? await readDrc() : undefined;
   const outcome = verifyEditOutcome(plan,after,{...(runNativeDrc ? {beforeDrc,afterDrc} : {}),ruleOptions});
-  return {...result,status:outcome.verdict,applied:true,patchResult,outcome};
+  const execution = {...result,status:outcome.verdict,applied:true,patchResult,outcome};
+  if (deferred) {
+    execution.saved = false;
+    if (save && ['PASS','NO_OP'].includes(outcome.verdict)) {
+      await saveDocument();
+      execution.saved = true;
+    }
+  }
+  if (outcome.verdict !== 'ROLLBACK_REQUIRED' || !autoRollback || typeof rollbackPatch !== 'function')
+    return execution;
+  try {
+    const rollbackInfo = await rollbackPatch(patchResult);
+    const restored = await readSnapshot();
+    if (restored.documentUuid !== plan.documentUuid) throw Error('ROLLBACK_DOCUMENT_MISMATCH');
+    if (boardFingerprint(restored).value !== plan.beforeFingerprint) throw Error('ROLLBACK_FINGERPRINT_MISMATCH');
+    return {...execution,status:'ROLLED_BACK',rolledBack:true,rollbackVerified:true,saved:false,rollbackInfo};
+  } catch (err) {
+    return {...execution,status:'DISK_RESTORE_REQUIRED',rolledBack:false,rollbackVerified:false,saved:false,
+      rollbackError:String(err?.message ?? err)};
+  }
 }

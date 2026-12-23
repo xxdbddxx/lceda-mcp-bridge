@@ -191,3 +191,37 @@ test('repair planning and guarded execution refresh the frozen model only after 
   await assert.rejects(repair(),/STALE_OR_MISMATCHED_MODEL/);
   assert.equal((await repair({handle:result.afterHandle})).summary.totalTargetFindings,0);
 });
+test('track apply undoes DRC regression and exposes only a verified restoration handle', async () => {
+  const {raw,cli,call} = setup();
+  const sessionId = 's';
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId});
+  cli.drc = async () => ({total:raw.board.lines.length});
+  const {planHandle} = await call('pcb_edit_plan_create',{...doc,handle,allowedNets:['A'],
+    backupPath:'before.epro2',includeNativeDrc:true,sessionId});
+  const patch = {deleteLineIds:[],addLines:[{net:'A',layer:1,start:[0,0],end:[1,0],width:0.254}]};
+  const edit = () => call('pcb_track_edit_apply',{...doc,sessionId,planHandle,patch,apply:true,save:true,runNativeDrc:true});
+  const events = [], patchResult = {commandGroupId:'g'};
+  cli.applyTrackPatch = async (sid,uuid,p) => {
+    assert.equal(p.save,false);
+    raw.board.lines = [{primitiveId:'a',net:'A',layer:1,lineWidth:10,primitiveLock:false,
+      startX:0,startY:0,endX:40,endY:0}];
+    return patchResult;
+  };
+  cli.saveDocument = async () => events.push('save');
+  cli.undoTrackPatch = async (sid,uuid,r) => {
+    events.push([sid,uuid,r]);
+    raw.board.lines = [];
+    return {method:'undoLastCommandGroup'};
+  };
+  const result = await edit();
+  assert.equal(result.status,'ROLLED_BACK');
+  assert.ok(result.outcome.violations.some(v => v.code === 'NATIVE_DRC_REGRESSION'));
+  assert.notEqual(result.afterHandle,handle);
+  const page = await call('pcb_model_page',{...doc,handle:result.afterHandle,section:'lines'});
+  assert.deepEqual(page.items,[]);
+  cli.undoTrackPatch = async () => { throw Error('undo failed'); };
+  const failed = await edit();
+  assert.equal(failed.status,'DISK_RESTORE_REQUIRED');
+  assert.ok(!('afterHandle' in failed));
+  assert.deepEqual(events,[[sessionId,'pcb',patchResult]]);
+});

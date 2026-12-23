@@ -58,31 +58,80 @@ async function invokeActive(eda, args) {
   guard(start);
   if (args.mode === 'patchTracks') {
     const lines = eda.pcb_PrimitiveLine;
+    const deletedLinesMil = [], createdLineIds = [];
     if (args.deleteLineIds.length) {
       const byId = new Map((await lines.getAll()).map(l => [l.primitiveId,l]));
       for (const id of args.deleteLineIds) {
         const line = byId.get(id);
         if (!line || line.primitiveLock || !args.allowedNets.includes(line.net) ||
             !args.allowedLayers.includes(line.layer)) throw Error('DELETE_TARGET_REJECTED');
+        const {net,layer,startX,startY,endX,endY,lineWidth} = line;
+        deletedLinesMil.push({net,layer,startX,startY,endX,endY,lineWidth});
       }
       guard(await info());
-      const ok = await lines.delete(args.deleteLineIds);
-      if (ok === false) throw Error('DELETE_FAILED');
     }
-    const createdLineIds = [];
-    for (const l of args.addLines) {
-      guard(await info());
-      const line = await lines.create(l.net,l.layer,l.startXMil,l.startYMil,l.endXMil,l.endYMil,l.widthMil,false);
-      const id = line?.primitiveId ?? line?.getState_PrimitiveId?.();
-      if (!id) throw Error('CREATE_FAILED');
-      createdLineIds.push(id);
+    const doc = eda.pcb_Document;
+    let groupId;
+    if (typeof doc?.beginCommandGroup === 'function') {
+      const grp = await doc.beginCommandGroup('pcbilot-track-patch');
+      groupId = grp?.groupId;
+      if (typeof groupId !== 'string' || !groupId.trim()) throw Error('COMMAND_GROUP_FAILED');
     }
-    if (args.save) {
+    try {
+      if (args.deleteLineIds.length) {
+        guard(await info());
+        if (await lines.delete(args.deleteLineIds) === false) throw Error('DELETE_FAILED');
+      }
+      for (const l of args.addLines) {
+        guard(await info());
+        const line = await lines.create(l.net,l.layer,l.startXMil,l.startYMil,l.endXMil,l.endYMil,l.widthMil,false);
+        const id = line?.primitiveId ?? line?.getState_PrimitiveId?.();
+        if (!id) throw Error('CREATE_FAILED');
+        createdLineIds.push(id);
+      }
+      if (groupId) {
+        guard(await info());
+        if (await doc.commitCommandGroup(groupId) === false) throw Error('COMMAND_GROUP_COMMIT_FAILED');
+      }
+    } catch (err) {
+      if (groupId) {
+        try { await doc.rollbackCommandGroup?.(groupId); } catch { /* preserve original failure */ }
+      }
+      throw err;
+    }
+    if (args.save === true) {
       guard(await info());
       await eda.pcb_Document.save();
     }
     guard(await info());
-    return {documentUuid:start.uuid,deletedCount:args.deleteLineIds.length,createdLineIds,saved:args.save};
+    return {documentUuid:start.uuid,deletedCount:args.deleteLineIds.length,createdLineIds,
+      deletedLinesMil,commandGroupId:groupId ?? null,saved:args.save};
+  }
+  if (args.mode === 'undoPatch') {
+    const {createdLineIds:ids,deletedLinesMil:deleted} = args;
+    const native = typeof eda.pcb_Document?.undoLastCommandGroup === 'function';
+    if (native) {
+      if (await eda.pcb_Document.undoLastCommandGroup() === false) throw Error('UNDO_FAILED');
+    } else {
+      if (!Array.isArray(ids) || !Array.isArray(deleted) || !(ids.length || deleted.length) ||
+          ids.some(id => typeof id !== 'string' || !id) ||
+          deleted.some(l => !l?.net || !Number.isInteger(l.layer) || !(l.lineWidth > 0) ||
+            ![l.startX,l.startY,l.endX,l.endY,l.lineWidth].every(Number.isFinite))) throw Error('UNDO_UNSUPPORTED');
+      const lines = eda.pcb_PrimitiveLine;
+      if (ids.length && await lines.delete(ids) === false) throw Error('DELETE_FAILED');
+      for (const l of deleted) {
+        guard(await info());
+        const line = await lines.create(l.net,l.layer,l.startX,l.startY,l.endX,l.endY,l.lineWidth,false);
+        if (!line) throw Error('CREATE_FAILED');
+      }
+    }
+    guard(await info());
+    return {documentUuid:start.uuid,method:native ? 'undoLastCommandGroup' : 'inversePatch'};
+  }
+  if (args.mode === 'saveDocument') {
+    if (await eda.pcb_Document.save() === false) throw Error('SAVE_FAILED');
+    guard(await info());
+    return {documentUuid:start.uuid,saved:true};
   }
   if (args.mode === 'drc') {
     if (typeof eda.pcb_Drc?.checkDetailed !== 'function') throw Error('DRC_UNSUPPORTED');
@@ -155,6 +204,19 @@ export function officialCli(runCommand = execute) {
         startXMil:start[0]/0.0254,startYMil:start[1]/0.0254,endXMil:end[0]/0.0254,endYMil:end[1]/0.0254,
         widthMil:width/0.0254}));
       const result = await invoke(sessionId,{documentUuid,mode:'patchTracks',...data,addLines});
+      if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
+      return result;
+    },
+    async undoTrackPatch(sessionId,documentUuid,patchResult = {}) {
+      id.parse(documentUuid);
+      const {createdLineIds,deletedLinesMil} = patchResult;
+      const result = await invoke(sessionId,{documentUuid,mode:'undoPatch',createdLineIds,deletedLinesMil});
+      if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
+      return result;
+    },
+    async saveDocument(sessionId,documentUuid) {
+      id.parse(documentUuid);
+      const result = await invoke(sessionId,{documentUuid,mode:'saveDocument'});
       if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
       return result;
     },
