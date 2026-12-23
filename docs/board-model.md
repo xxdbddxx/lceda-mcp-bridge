@@ -24,10 +24,15 @@ node src/verify-live.mjs $sid $pcb
 New-Item -ItemType Directory -Force work | Out-Null
 node src/inspect.mjs snapshot $sid $pcb > work/raw.json
 node src/inspect.mjs offline work/raw.json
+node src/inspect.mjs analyze work/raw.json
+node src/inspect.mjs analyze $sid $pcb
+node src/inspect.mjs drc $sid $pcb
 node src/inspect.mjs model $sid $pcb > work/model.json
 ```
 
 offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 review-cli.mjs 比较采集包内的 board 字段，两种完整文件均不能直接传给它。快照只用于分析，恢复工程仍需完整原生备份。
+
+`analyze SNAPSHOT.json` 离线分析采集包，`analyze SID UUID` 读取当前 PCB 后分析。两者都输出拓扑和规则结果。`drc SID UUID` 单独调用原生 DRC。只有状态为 `passed` 或 `failed` 且 `failedItems === 0` 才接受结果。`failedItems !== 0` 时拒绝并报 `DRC_INCOMPLETE`。检查执行完整仍可能有违规。
 
 ## MCP 调用顺序
 
@@ -36,11 +41,29 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 3. 向 pcb_model_page 传 {"handle":"CAPTURE_HANDLE","documentUuid":"PCB_UUID","section":"pads","limit":20,"offset":0}。按 next 继续读取直到 null。limit 范围 1 至 100。
 4. 每个 MCP 进程仅保留最近一次成功采集。请串行采集。再次成功采集后旧句柄失效，重启会清空。读取页只返回当时的数据。不要将模型句柄传给 pcb_review_compare。
 
+第二阶段的四个工具只读 PCB。按以下顺序使用，前两步都传入采集所得的 `handle` 和 `documentUuid`。
+
+1. `pcb_model_topology` 分页查看各网络的连通状态和覆盖缺口。
+2. `pcb_model_rules` 分页查看规则命中与豁免。检查 `coverage.complete`，若为 false，按 `unknownReasons` 核对未覆盖项。零命中不能排除这些问题。
+3. `pcb_edit_plan_create` 传入基线句柄、文档 UUID、`allowedNets` 和备份信息，保存返回的 `planHandle`。新计划替换旧计划。要比较原生 DRC，创建时传 `includeNativeDrc: true` 和 `sessionId`。
+4. 改版后重新调用 `pcb_model_capture`，再向 `pcb_edit_plan_verify` 传入 `planHandle`、新句柄 `afterHandle` 和 `documentUuid`。复查原生 DRC 时传 `runNativeDrc: true` 和 `sessionId`。验证只报告判定和回滚路径。
+
+## 本地工程目录备份与回滚
+
+在编辑和同步暂停时使用 `src/core/backup.mjs`。MCP 计划仅记录备份信息，文件操作由本地调用方执行。
+
+1. `createBackupCopy(sourceDir, backupDir)` 在工程外创建独立的新目录，复制前后分别计算源和副本摘要，核对一致后将返回的 `backupPath`、`backupSha256` 传给 `createEditPlan` 或创建计划的 MCP 工具。
+2. `hashDirectory` 按使用 `/` 分隔的相对路径排序，对普通文件的 `{path, bytes, sha256}` 数组做 JSON 序列化并计算 SHA-256。摘要不含根路径、时间戳、权限或空目录。`verifyBackupCopy(backupPath, backupSha256)` 重新计算摘要并返回 `ok`。
+3. 判定为 `ROLLBACK_REQUIRED` 时，`rollbackTarget` 指向备份。调用 `restoreBackupCopy(result.rollbackTarget, targetDir, plan.backup.sha256)`，第二个参数须为已有的待恢复工程目录。两目录不得重叠，遍历遇到符号链接即拒绝。备份摘要不符时在清理前报 `BACKUP_INTEGRITY_FAILED`。
+
+恢复会清空目标目录内容、复制备份并重新校验摘要。此过程非原子操作，中断时目标可能只恢复了一部分。
+
 ## 数据约定
 
 | 字段 | 内容 |
 |---|---|
 | schema、documentUuid、copperLayers | lceda.board/v1、活动文档 UUID、铜层数 |
+| copperLayerIds | 官方 CLI 从 `eda.pcb_Layer.getAllLayers()` 中选取 `layerStatus !== 0` 且类型为 `SIGNAL` 或 `PLANE` 的层，正整数 ID 去重升序排列。有可用记录时写入 |
 | components | 器件 ID、位号、中心坐标、角度、层、锁定状态、padIds |
 | pads | 以板级焊盘为准，每个 ID 一条。componentId 为空时未匹配器件。number 保留字符串 |
 | lines | 直线段，保留原层号、网络、锁定、宽度及起止点。未按铜层过滤 |
