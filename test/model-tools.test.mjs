@@ -225,3 +225,17 @@ test('track apply undoes DRC regression and exposes only a verified restoration 
   assert.ok(!('afterHandle' in failed));
   assert.deepEqual(events,[[sessionId,'pcb',patchResult]]);
 });
+
+test('rules tool filters engineering findings and forwards per-net limits', async () => {
+  const {raw,call} = setup();
+  raw.board.lines = ['A','B'].map((net,i) => ({net,primitiveId:'l'+i,layer:1,primitiveLock:false,
+    lineWidth:10,startX:0,endX:100,startY:i*18,endY:i*18}));
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  const run = (ruleId,options = {}) => call('pcb_model_rules',{...doc,handle,copperLayerIds:[1,2],ruleId,...options});
+  const options = {netClearancesMm:{A:.254},minNetWidthsMm:{B:{minWidthMm:1,maxNeckdownMm:1}}};
+  for (const id of ['SAME_NET_REDUNDANT_LOOP','CLOSE_DRILL_HOLES','NET_CLEARANCE_VIOLATION','EXCESSIVE_NECKDOWN_LENGTH']) {
+    assert.equal((await run(id)).totalFindings,0);
+    const r = await run(id,options);
+    assert.deepEqual(r.findings.map(f => f.ruleId),id.startsWith('NET_') || id.startsWith('EXCESSIVE_') ? [id] : []);
+  }
+});

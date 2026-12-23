@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
-import { evaluateRules } from './core/rules.mjs';
+import { evaluateRules, ruleIds } from './core/rules.mjs';
 import { planTrackRepairs } from './core/repair.mjs';
 import { executeTrackEdit } from './core/edit-executor.mjs';
 import { createEditPlan, verifyEditOutcome } from './core/edit-guard.mjs';
@@ -143,7 +143,14 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
     {...analysis,maxChamferMm:threshold,staircaseMinSegments:z.number().int().min(2).optional(),
       staircaseMaxSegmentMm:threshold,detourMinExcessMm:threshold,
       exceptions,
-      ruleId:z.enum(['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD']).optional(),
+      minDrillClearanceMm:z.number().finite().nonnegative().optional(),
+      sameNetMinDrillClearanceMm:z.number().finite().nonnegative().optional(),
+      minClearanceMm:z.number().finite().nonnegative().optional(),
+      netClearancesMm:z.record(z.string(),z.number().finite().positive()).optional(),
+      maxNeckdownLengthMm:threshold,neckdownRatio:z.number().finite().gt(1).optional(),
+      minNetWidthsMm:z.record(z.string(),z.union([z.number().finite().positive(),
+        z.object({minWidthMm:z.number().finite().positive(),maxNeckdownMm:threshold}).strict()])).optional(),
+      ruleId:z.enum(ruleIds).optional(),
       category:z.enum(['style','manufacturing']).optional()},
     args => {
       const {findings,exempted,topologyCoverage,...result} = evaluateRules(frozen(args),args);

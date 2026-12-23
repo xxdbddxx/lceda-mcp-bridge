@@ -1,7 +1,9 @@
 import { analyzeTopology } from './topology.mjs';
 
-const catalog = ['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD']
-  .map(ruleId => ({ruleId,category:ruleId === 'VIA_IN_SMD_PAD' ? 'manufacturing' : 'style',defaultSeverity:'warning'}));
+export const ruleIds = ['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD',
+  'SAME_NET_REDUNDANT_LOOP','CLOSE_DRILL_HOLES','NET_CLEARANCE_VIOLATION','EXCESSIVE_NECKDOWN_LENGTH'];
+const catalog = ruleIds
+  .map((ruleId,i) => ({ruleId,category:i === 3 || i >= 5 ? 'manufacturing' : 'style',defaultSeverity:'warning'}));
 const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const order = (a,b) => compare(a.ruleId,b.ruleId) || compare(a.net ?? '',b.net ?? '') ||
   (a.layer ?? -1)-(b.layer ?? -1) || compare(a.primitiveIds[0],b.primitiveIds[0]) ||
@@ -18,7 +20,14 @@ function settings(model,options) {
   if (!plain(options)) invalid();
   const {maxChamferMm = 0.4,staircaseMinSegments = 3,staircaseMaxSegmentMm = 0.4,
     detourMinExcessMm = 0.2,exceptions = {},topologyResult,copperLayerIds,multiLayerId = 12,
-    toleranceMm = 1e-4} = options;
+    toleranceMm = 1e-4,minDrillClearanceMm = .25,sameNetMinDrillClearanceMm = .2,
+    minClearanceMm = .15,netClearancesMm = {},maxNeckdownLengthMm = 1.5,neckdownRatio = 1.8,
+    minNetWidthsMm = {}} = options;
+  if (![minDrillClearanceMm,sameNetMinDrillClearanceMm,minClearanceMm].every(n => Number.isFinite(n) && n >= 0) ||
+      !positive(maxNeckdownLengthMm) || !positive(neckdownRatio) || neckdownRatio <= 1 ||
+      !plain(netClearancesMm) || !Object.values(netClearancesMm).every(positive) ||
+      !plain(minNetWidthsMm) || !Object.values(minNetWidthsMm).every(v => positive(v) ||
+        (plain(v) && positive(v.minWidthMm) && (v.maxNeckdownMm === undefined || positive(v.maxNeckdownMm))))) invalid();
   const layer = n => Number.isInteger(n) && n > 0;
   if (![maxChamferMm,staircaseMaxSegmentMm,detourMinExcessMm].every(positive) ||
       !Number.isInteger(staircaseMinSegments) || staircaseMinSegments < 2 || !plain(exceptions) ||
@@ -35,10 +44,12 @@ function settings(model,options) {
       topologyResult.documentUuid !== model?.documentUuid)) invalid();
   const topology = topologyResult ?? analyzeTopology(model,{copperLayerIds,multiLayerId,toleranceMm});
   return {maxChamferMm,staircaseMinSegments,staircaseMaxSegmentMm,detourMinExcessMm,
+    minDrillClearanceMm,sameNetMinDrillClearanceMm,minClearanceMm,maxNeckdownLengthMm,neckdownRatio,
+    widths:new Map(Object.entries(minNetWidthsMm)),gaps:new Map(Object.entries(netClearancesMm)),
     nets,pads,vias,topology,multiLayerId,tol:toleranceMm,copper:new Set(topology.copperLayerIds)};
 }
 
-// Match topology's mil dimensions and elliptical OVAL convention.
+// Match topology's mil dimensions and stadium-shaped OVAL convention.
 function padGeometry(p) {
   const [kind,w,h] = p.shapeRawMil;
   if (!positive(w) || (kind !== 'CIRCLE' && (!positive(h) || !['RECT','ELLIPSE','OVAL'].includes(kind)))) {
@@ -62,29 +73,51 @@ function padGeometry(p) {
 function segment(line,reverse) {
   const [a,b] = reverse ? [line.end,line.start] : [line.start,line.end];
   const dx = b[0]-a[0], dy = b[1]-a[1];
-  return {a,b,dx,dy,length:Math.hypot(dx,dy),id:line.id};
+  return {a,b,dx,dy,length:Math.hypot(dx,dy),id:line.id,width:line.width};
 }
 
 // Cluster endpoints transitively, then walk each edge once, anchors before cycles.
-function* chains(lines,tol,contact) {
+function graph(lines,tol) {
   const points = lines.flatMap(l => [l.start,l.end]);
   const parent = points.map((_,i) => i);
   function root(i) {
     while (parent[i] !== i) i = parent[i] = parent[parent[i]];
     return i;
   }
-  const sorted = parent.toSorted((i,j) => points[i][0]-points[j][0]);
-  for (const [k,i] of sorted.entries()) {
-    for (let m = k-1; m >= 0; m--) {
-      const j = sorted[m];
-      if (points[i][0]-points[j][0] > tol) break;
-      if (distance(points[i],points[j]) <= tol) parent[root(i)] = root(j);
+  // Large nets often have thousands of vertically aligned endpoints.
+  if (points.length > 64) {
+    const cells = new Map(), size = Math.max(tol,1e-9);
+    for (const [i,[x,y]] of points.entries()) {
+      const u = Math.floor(x/size), v = Math.floor(y/size);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const bucket = cells.get((u+dx)+','+(v+dy));
+        if (bucket) for (const j of bucket)
+          if (distance(points[i],points[j]) <= tol) parent[root(i)] = root(j);
+      }
+      const key = u+','+v;
+      if (!cells.has(key)) cells.set(key,[]);
+      cells.get(key).push(i);
+    }
+  } else {
+    const sorted = parent.toSorted((i,j) => points[i][0]-points[j][0]);
+    for (const [k,i] of sorted.entries()) {
+      for (let m = k-1; m >= 0; m--) {
+        const j = sorted[m];
+        if (points[i][0]-points[j][0] > tol) break;
+        if (distance(points[i],points[j]) <= tol && root(i) !== root(j)) {
+          parent[root(i)] = root(j);
+        }
+      }
     }
   }
   const vertices = Map.groupBy(points.map((_,i) => i),root);
+  return {lines,points,vertices,root};
+}
+
+function* chains({lines,points,vertices,root},contact) {
   const anchors = new Set();
   for (const [v,ends] of vertices) {
-    if (ends.length !== 2 || ends.some(i => contact(...points[i]))) anchors.add(v);
+    if (ends.length !== 2 || ends.some(i => contact.has(points[i]))) anchors.add(v);
   }
   const seen = new Set();
   for (const v of [...anchors,...vertices.keys()]) {
@@ -100,6 +133,80 @@ function* chains(lines,tol,contact) {
       }
       if (path.length) yield {path,cycle:!anchors.has(v)};
     }
+  }
+}
+
+// Each incidence is an endpoint index. Retain parallel edges and count both ends of a self-loop.
+function* clusters({lines,vertices,root},peel) {
+  const removed = new Set(), pending = [], degree = new Map();
+  if (peel) {
+    for (const [v,ends] of vertices) {
+      degree.set(v,ends.length);
+      if (ends.length === 1) pending.push(v);
+    }
+    while (pending.length) {
+      for (const i of vertices.get(pending.pop())) {
+        if (removed.has(i >> 1)) continue;
+        removed.add(i >> 1);
+        const other = root(i ^ 1), n = degree.get(other)-1;
+        degree.set(other,n);
+        if (n === 1) pending.push(other);
+      }
+    }
+  }
+  if (removed.size === lines.length) return;
+  const visited = new Set();
+  for (const v of vertices.keys()) {
+    if (visited.has(v)) continue;
+    pending.push(v);
+    const parts = [];
+    let count = 0;
+    while (pending.length) {
+      const u = pending.pop();
+      if (visited.has(u)) continue;
+      visited.add(u);
+      count++;
+      for (const i of vertices.get(u)) {
+        const j = i >> 1;
+        if (removed.has(j)) continue;
+        removed.add(j);
+        parts.push(segment(lines[j],false));
+        pending.push(root(i ^ 1));
+      }
+    }
+    if (parts.length) yield {parts,cycleCount:parts.length-count+1};
+  }
+}
+
+// A monotone, uniform, axis-aligned run cannot bend, close or neck down.
+function straightRun(rows,tol) {
+  const first = rows[0], axis = first.start[0] === first.end[0] ? 1 : 0;
+  const fixed = first.start[1-axis], sign = Math.sign(first.end[axis]-first.start[axis]);
+  let last = -Infinity;
+  for (const {start,end,width} of rows) {
+    if (width !== first.width || start[1-axis] !== fixed || end[1-axis] !== fixed ||
+        sign*start[axis] < last || sign*(end[axis]-start[axis]) <= tol) return false;
+    last = sign*end[axis];
+  }
+  return true;
+}
+
+function engineering(g,net,opts,report) {
+  const {lines,vertices} = g;
+  if (lines.length * 2 > vertices.size) {
+    for (const {parts,cycleCount} of clusters(g,true))
+      report(4,parts,{cycleCount,segmentCount:parts.length,loopLengthMm:sum(parts)});
+  }
+  if (!net) return;
+  const cfg = opts.widths.get(net), limit = cfg?.maxNeckdownMm ?? opts.maxNeckdownLengthMm;
+  const trunk = cfg?.minWidthMm ?? cfg ?? lines.reduce((w,l) => Math.max(w,l.width),0);
+  const narrow = lines.filter(l => cfg ? above(trunk,l.width) :
+    l.width < trunk && !above(l.width*opts.neckdownRatio,trunk));
+  if (!narrow.length) return;
+  for (const {parts} of clusters(graph(narrow,opts.tol),false)) {
+    const length = sum(parts);
+    if (above(length,limit)) report(7,parts,{neckdownLengthMm:length,maxAllowedLengthMm:limit,
+      minSegmentWidthMm:parts.reduce((w,p) => Math.min(w,p.width),Infinity),referenceTrunkWidthMm:trunk});
   }
 }
 
@@ -172,12 +279,170 @@ function location(points) {
   return {x:left/2+right/2,y:bottom/2+top/2,bboxMm:[left,bottom,right,top]};
 }
 
+// Convex cores with a round offset for tracks, stadium pads and circular rings.
+function shape(p) {
+  if (p.start) return {x:(p.start[0]+p.end[0])/2,y:(p.start[1]+p.end[1])/2,
+    u:(p.end[0]-p.start[0])/2,v:(p.end[1]-p.start[1])/2,r:p.width/2};
+  const {x,y,kind} = p;
+  if (!kind || p.area === null) return {x,y,r:(p.diameter ?? 0)/2};
+  const [,w,h] = p.shapeRawMil, rx = w*.0127, ry = h*.0127;
+  if (kind === 'CIRCLE') return {x,y,r:rx};
+  const angle = p.rotationDeg*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
+  if (kind === 'OVAL') {
+    const r = Math.min(rx,ry);
+    return {x,y,u:c*(rx-r)-s*(ry-r),v:s*(rx-r)+c*(ry-r),r};
+  }
+  return {x,y,kind,rx,ry,c,s,r:0};
+}
+
+function support({x,y,u,v,kind,c,s,rx,ry},dx,dy) {
+  if (!kind) {
+    if (!u && !v) return [x,y];
+    const sign = Math.sign(u*dx+v*dy);
+    return [x+sign*u,y+sign*v];
+  }
+  const a = rx*(c*dx+s*dy), b = ry*(c*dy-s*dx);
+  const scale = kind === 'ELLIPSE' ? Math.hypot(a,b) : 0;
+  const h = rx*(scale ? a/scale : Math.sign(a)), k = ry*(scale ? b/scale : Math.sign(b));
+  return [x+c*h-s*k,y+s*h+c*k];
+}
+
+const cross = (a,b) => a[0]*b[1]-a[1]*b[0];
+const norm = p => Math.hypot(p[0],p[1]);
+function closest(a,b) {
+  const x = b[0]-a[0], y = b[1]-a[1];
+  const t = Math.max(0,Math.min(1,-(x*a[0]+y*a[1])/(x*x+y*y || 1)));
+  return [a[0]+t*x,a[1]+t*y];
+}
+
+// GJK distance. A supporting line bounds the remaining error. For intersecting
+// cores only the sign matters, including at a configured zero clearance.
+function gap(a,b) {
+  const radius = a.r+b.r;
+  function extreme(x,y) {
+    const p = support(a,x,y), q = support(b,-x,-y);
+    return [p[0]-q[0],p[1]-q[1]];
+  }
+  let p = extreme(1,0), q = p, nearest = p;
+  for (let i = 0; i < 96; i++) {
+    const d = norm(nearest);
+    if (d < 1e-14) {
+      if (radius) return -radius;
+      if (p === q) return 0;
+      const x = p[1]-q[1], y = q[0]-p[0];
+      const depth = (x,y) => { const [u,v] = extreme(x,y); return (x*u+y*v)/Math.hypot(x,y); };
+      return -Math.min(depth(x,y),depth(-x,-y));
+    }
+    const r = extreme(-nearest[0],-nearest[1]);
+    const lower = (nearest[0]*r[0]+nearest[1]*r[1])/d;
+    if (d-lower <= 1e-15) return d-radius;
+    const sides = [cross(p,q),cross(q,r),cross(r,p)];
+    if (sides.every(n => n > 0) || sides.every(n => n < 0))
+      return -radius-Math.min(Math.abs(sides[0])/distance(p,q),Math.abs(sides[1])/distance(q,r),
+        Math.abs(sides[2])/distance(r,p));
+    const pr = closest(p,r), qr = closest(q,r);
+    if (norm(pr) <= norm(qr)) nearest = pr;
+    else { p = q; nearest = qr; }
+    q = r;
+  }
+  return norm(nearest)-radius;
+}
+
+function drill(p) {
+  if (p.drill !== undefined) return p.drill;
+  const [type,w,h] = p.holeRawMil ?? [];
+  if (!positive(w)) return 0;
+  return .0254*(type === 'ROUND' ? w : positive(h) ? Math.max(w,h) : 0);
+}
+
+function inspectPairs(lines,pads,vias,opts,record,unknown) {
+  const grid = new Map(), large = [], all = [], contacts = new Set();
+  const {copper,multiLayerId,tol,minClearanceMm,gaps} = opts;
+  const drillMargin = Math.max(opts.minDrillClearanceMm,opts.sameNetMinDrillClearanceMm);
+  function inspect(a,b) {
+    const p = a.p, q = b.p, sameNet = Boolean(p.net && p.net === q.net);
+    if (p.start && !q.start && p.net === q.net && b.active && (!b.layer || b.layer === p.layer)) {
+      for (const point of [p.start,p.end]) {
+        const [x,y] = point;
+        if (b.via ? Math.hypot(q.x-x,q.y-y) <= q.diameter/2+tol : q.contains(x,y,tol)) contacts.add(point);
+      }
+    }
+    if (a.drill && b.drill) {
+      const required = sameNet ? opts.sameNetMinDrillClearanceMm : opts.minDrillClearanceMm;
+      const centerDistanceMm = Math.hypot(p.x-q.x,p.y-q.y);
+      const holeGapMm = centerDistanceMm-(a.drill+b.drill)/2;
+      if (above(required,holeGapMm)) record(5,p.net || q.net || null,null,[p.id,q.id],[[p.x,p.y],[q.x,q.y]],
+        {holeGapMm,centerDistanceMm,requiredGapMm:required,sameNet,overlapping:holeGapMm < 0},
+        ((a.via && opts.vias.has(p.id)) || (b.via && opts.vias.has(q.id))) && 'EXEMPT_VIA');
+    }
+    if (a.smd && b.via) {
+      const complex = p.area === null;
+      if (p.contains(q.x,q.y,tol+(complex ? q.diameter/2 : 0))) {
+        const reason = opts.pads.has(p.id) ? 'THERMAL_PAD_EXEMPTION' : opts.vias.has(q.id) && 'EXEMPT_VIA';
+        const extra = [...(unknown.get(p.net) ?? [])];
+        if (complex) extra.push('COMPLEX_PAD_SHAPE');
+        record(3,q.net || p.net || null,p.layer,[p.id,q.id],[[p.x,p.y],[q.x,q.y]],
+          {viaId:q.id,padId:p.id,padLayer:p.layer,padShapeKind:p.kind,drillMm:q.drill,
+            viaDiameterMm:q.diameter,padAreaMm2:p.area},reason,extra,complex ? 'low' : 'high');
+      }
+    }
+    if (sameNet || !a.active || !b.active || (a.layer && b.layer && a.layer !== b.layer)) return;
+    const required = Math.max(a.clearance,b.clearance);
+    const actual = gap(shape(p),shape(q));
+    if (!above(required,actual)) return;
+    const nets = (p.id < q.id ? [p.net,q.net] : [q.net,p.net]).map(n => n ?? null);
+    const complex = p.area === null || q.area === null;
+    record(6,nets.filter(Boolean).sort()[0] ?? null,a.layer ?? b.layer,[p.id,q.id],
+      [p,q].flatMap(l => l.start ? [l.start,l.end] : [[l.x,l.y]]),
+      {actualClearanceMm:actual,requiredClearanceMm:required,nets},false,
+      complex ? ['COMPLEX_PAD_SHAPE'] : [],complex ? 'low' : 'high');
+  }
+  function add(p,via = false) {
+    const hole = drill(p), layer = via || p.layer === multiLayerId || hole ? null : p.layer;
+    const active = via ? p.viaType === 0 && p.blindRule === null : layer === null || copper.has(layer);
+    if (!active && !hole && !via) return;
+    const smd = active && p.holeRawMil === null && layer !== null;
+    const clearance = Math.max(minClearanceMm,gaps.get(p.net) ?? 0);
+    const padRadius = p.area ? Math.hypot(p.shapeRawMil[1],p.shapeRawMil[2] ?? 0)*.0127 : 0;
+    const margin = Math.max((p.width ?? p.diameter ?? 0)/2+clearance,padRadius+clearance,
+      p.start ? 0 : Math.max(padRadius,(p.diameter ?? 0)/2)+tol,hole ? hole/2+drillMargin : 0);
+    const x = p.start?.[0] ?? p.x, y = p.start?.[1] ?? p.y;
+    const u = p.end?.[0] ?? x, v = p.end?.[1] ?? y;
+    const left = Math.floor((Math.min(x,u)-margin)/2), right = Math.floor((Math.max(x,u)+margin)/2);
+    const bottom = Math.floor((Math.min(y,v)-margin)/2), top = Math.floor((Math.max(y,v)+margin)/2);
+    const b = {p,via,smd,active,layer,drill:hole,clearance,left,bottom};
+    // Emit at the first common cell only. Bound memory for oversized boxes.
+    if ((right-left+1)*(top-bottom+1) > 4096 || ![left,right,bottom,top].every(Number.isSafeInteger)) {
+      for (const a of all) inspect(a,b);
+      large.push(b);
+    } else {
+      for (const a of large) inspect(a,b);
+      for (let i = left; i <= right; i++) {
+        let col = grid.get(i);
+        if (!col) grid.set(i,col = new Map());
+        for (let j = bottom; j <= top; j++) {
+          let bucket = col.get(j);
+          if (!bucket) col.set(j,bucket = []);
+          for (const a of bucket)
+            if (i === Math.max(left,a.left) && j === Math.max(bottom,a.bottom)) inspect(a,b);
+          bucket.push(b);
+        }
+      }
+    }
+    all.push(b);
+  }
+  for (const l of lines) add(l);
+  for (const p of pads) add(p);
+  for (const v of vias) add(v,true);
+  return contacts;
+}
+
 export function evaluateRules(model,options = {}) {
   if (options?.topologyResult !== undefined && (model?.schema !== 'lceda.board/v1' ||
       !Array.isArray(model.pads) || !Array.isArray(model.lines) || !Array.isArray(model.vias)))
     throw Error('INVALID_BOARD_MODEL');
   const opts = settings(model,options);
-  const {topology,copper,multiLayerId,tol} = opts;
+  const {topology,copper,tol} = opts;
   const unknown = new Map(topology.nets.map(n => [n.name,n.unknownReasons]));
   const findings = [], exempted = [];
   function record(index,net,layer,ids,points,evidence,reason,extra = [],confidence = 'high') {
@@ -187,30 +452,18 @@ export function evaluateRules(model,options = {}) {
     else findings.push({...key,category,severity,locationMm:location(points),evidence,confidence,
       uncoveredReasons:[...new Set([...(unknown.get(net) ?? []),...extra])].sort()});
   }
-  const pads = model.pads.map(p => ({...p,...padGeometry(p)}));
+  const pads = model.pads.map(p => ({...p,...padGeometry(p)})).sort((a,b) => compare(a.id,b.id));
   const lines = model.lines.filter(l => copper.has(l.layer)).sort((a,b) => compare(a.id,b.id));
+  const vias = model.vias.toSorted((a,b) => compare(a.id,b.id));
+  const contacts = inspectPairs(lines,pads,vias,opts,record,unknown);
   for (const [net,group] of Map.groupBy(lines,l => l.net)) {
-    const through = model.vias.filter(v => v.net === net && v.viaType === 0 && v.blindRule === null);
     for (const [layer,rows] of Map.groupBy(group,l => l.layer)) {
-      const local = pads.filter(p => p.net === net && (p.layer === layer || p.layer === multiLayerId));
-      const contact = (x,y) => local.some(p => p.contains(x,y,tol)) ||
-        through.some(v => Math.hypot(v.x-x,v.y-y) <= v.diameter/2+tol);
+      if (!opts.widths.has(net) && straightRun(rows,tol)) continue;
       const report = (index,parts,evidence) => record(index,net || null,layer,parts.map(p => p.id),
-        parts.flatMap(p => [p.a,p.b]),evidence,opts.nets.has(net) && 'EXEMPT_NET');
-      for (const chain of chains(rows,tol,contact)) style(chain,opts,report);
-    }
-  }
-  for (const p of pads) {
-    if (!copper.has(p.layer) || p.layer === multiLayerId || p.holeRawMil !== null) continue;
-    const complex = p.area === null;
-    for (const v of model.vias) {
-      if (!p.contains(v.x,v.y,tol+(complex ? v.diameter/2 : 0))) continue;
-      const reason = opts.pads.has(p.id) ? 'THERMAL_PAD_EXEMPTION' : opts.vias.has(v.id) && 'EXEMPT_VIA';
-      const extra = [...(unknown.get(p.net) ?? [])];
-      if (complex) extra.push('COMPLEX_PAD_SHAPE');
-      record(3,v.net || p.net || null,p.layer,[p.id,v.id],[[p.x,p.y],[v.x,v.y]],
-        {viaId:v.id,padId:p.id,padLayer:p.layer,padShapeKind:p.kind,drillMm:v.drill,
-          viaDiameterMm:v.diameter,padAreaMm2:p.area},reason,extra,complex ? 'low' : 'high');
+        parts.flatMap(p => [p.a,p.b]),evidence,index !== 7 && opts.nets.has(net) && 'EXEMPT_NET');
+      const g = graph(rows.filter(l => l.start[0] !== l.end[0] || l.start[1] !== l.end[1]),tol);
+      for (const chain of chains(g,contacts)) style(chain,opts,report);
+      engineering(g,net,opts,report);
     }
   }
   const byRule = Object.fromEntries(catalog.map(r => [r.ruleId,0]));

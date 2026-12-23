@@ -29,7 +29,8 @@ test('diagonal threshold, evidence, location and summary', () => {
   const r = check({lines:diagonal});
   assert.equal(r.schema,'lceda.rules/v1');
   assert.deepEqual(r.summary,{totalFindings:1,byRule:{LONG_DIAGONAL_TRUNK:1,SHORT_SEGMENT_STAIRCASE:0,
-    REDUNDANT_DETOUR:0,VIA_IN_SMD_PAD:0},byCategory:{style:1,manufacturing:0},
+    REDUNDANT_DETOUR:0,VIA_IN_SMD_PAD:0,SAME_NET_REDUNDANT_LOOP:0,CLOSE_DRILL_HOLES:0,
+    NET_CLEARANCE_VIOLATION:0,EXCESSIVE_NECKDOWN_LENGTH:0},byCategory:{style:1,manufacturing:0},
     bySeverity:{warning:1,info:0},exemptedCount:0,coverageComplete:true});
   const [f] = r.findings;
   assert.equal(f.ruleId,'LONG_DIAGONAL_TRUNK');
@@ -102,8 +103,8 @@ test('detour threshold includes exactly 0.2 mm of extra travel', () => {
 test('only solid copper SMD pads count, including unassigned blind vias', () => {
   const pads = [pad('p'),pad('multi',['CIRCLE',40],12),{...pad('hole'),hole:['ROUND',10]},pad('silk',undefined,3)];
   const r = check({pads,vias:[{...via('v'),viaType:1,net:''}]});
-  assert.equal(r.findings.length,1);
-  const [f] = r.findings;
+  assert.equal(r.summary.byRule.VIA_IN_SMD_PAD,1);
+  const f = r.findings.find(f => f.ruleId === 'VIA_IN_SMD_PAD');
   assert.equal(f.confidence,'high');
   assert.equal(f.category,'manufacturing');
   assert.deepEqual(f.primitiveIds,['p','v']);
@@ -127,8 +128,8 @@ test('ellipse, oval and circle use curved edges and area', () => {
 
 test('complex pads use conservative center fallback', () => {
   const r = check({pads:[pad('p',['POLYGON'])],vias:[via('in'),via('out',0.13)]});
-  assert.equal(r.findings.length,1);
-  const [f] = r.findings;
+  assert.equal(r.summary.byRule.VIA_IN_SMD_PAD,1);
+  const f = r.findings.find(f => f.ruleId === 'VIA_IN_SMD_PAD');
   assert.equal(f.confidence,'low');
   assert.equal(f.evidence.padAreaMm2,null);
   assert.deepEqual(f.uncoveredReasons,['COMPLEX_PAD_SHAPE']);
@@ -185,6 +186,114 @@ test('80 by 20 mil stadium includes shoulders and excludes bounding corners', ()
   const r = 10*0.0254, hx = 30*0.0254;
   const result = check({pads:[pad('p',['OVAL',80,20])],
     vias:[via('shoulder',hx,0.9*r),via('corner',hx+0.9*r,0.9*r)]});
-  assert.deepEqual(result.findings.map(f => f.evidence.viaId),['shoulder']);
-  near(result.findings[0].evidence.padAreaMm2,4*hx*r+Math.PI*r*r);
+  const inside = result.findings.filter(f => f.ruleId === 'VIA_IN_SMD_PAD');
+  assert.deepEqual(inside.map(f => f.evidence.viaId),['shoulder']);
+  near(inside[0].evidence.padAreaMm2,4*hx*r+Math.PI*r*r);
+});
+
+const hits = (id,board,options) => check(board,options).findings.filter(f => f.ruleId === id);
+const track = (id,net,y,width = .2,layer = 1) =>
+  ({...path([[0,y],[2,y]],layer,id)[0],net,lineWidth:mil(width)});
+
+test('2-core retains cycles and parallel edges but strips branches', () => {
+  const id = 'SAME_NET_REDUNDANT_LOOP';
+  const triangle = path([[0,0],[3,0],[3,4],[0,0]]);
+  const tree = [...path([[0,0],[-1,0],[-2,0]],1,'a'),...path([[-1,0],[-1,1]],1,'b')];
+  const lines = [...tree,...triangle];
+  const loops = hits(id,{lines});
+  assert.deepEqual(loops.map(f => f.primitiveIds),[['l0','l1','l2']]);
+  assert.deepEqual(loops[0].evidence,{cycleCount:1,segmentCount:3,loopLengthMm:12});
+  assert.deepEqual(hits(id,{lines:tree}),[]);
+  assert.equal(hits(id,{lines:path([[0,0],[1,0],[0,0]])})[0].evidence.cycleCount,1);
+  const r = check({lines},{exceptions:{exemptNets:['N']}});
+  assert.equal(r.exempted.find(f => f.ruleId === id).reason,'EXEMPT_NET');
+});
+
+test('hole wall clearance distinguishes nets, exemptions, round and slot drills', () => {
+  const id = 'CLOSE_DRILL_HOLES';
+  const pair = (gap,net) => ({vias:[via('a'),{...via('b',.127+gap),net}]});
+  for (const [net,gap,count] of [['B',.24,1],['B',.25,0],['N',.19,1],['N',.22,0],['',.22,1]])
+    assert.equal(hits(id,pair(gap,net)).length,count);
+  const r = check(pair(.1,'N'),{exceptions:{exemptViaIds:['a']}});
+  assert.equal(r.exempted[0].reason,'EXEMPT_VIA');
+  for (const hole of [['ROUND',20],['SLOT',10,20]]) {
+    const [f] = hits(id,{pads:[{...pad('p'),hole}],vias:[via('v')]});
+    near(f.evidence.holeGapMm,-.3175);
+    assert.equal(f.evidence.overlapping,true);
+  }
+});
+
+test('copper clearance is layer aware and uses the larger net requirement', () => {
+  const id = 'NET_CLEARANCE_VIOLATION';
+  const lines = [track('a','+12V',0),track('b','B',.4),track('c','C',.8),track('d','B',0,.2,2)];
+  assert.deepEqual(hits(id,{lines}),[]);
+  const graded = hits(id,{lines},{netClearancesMm:{'+12V':.254}});
+  assert.deepEqual(graded.map(f => f.primitiveIds),[['a0','b0']]);
+  near(graded[0].evidence.actualClearanceMm,.2);
+  assert.equal(graded[0].evidence.requiredClearanceMm,.254);
+  assert.equal(hits(id,{lines:[lines[0],track('b','B',.3)]}).length,1);
+  assert.equal(hits(id,{lines:[lines[0],track('b','+12V',0)]}).length,0);
+  const vias = [via('a'),{...via('b',.35),net:'B'}];
+  assert.deepEqual(hits(id,{vias},{copperLayerIds:[1,2,15,16]}).map(f => f.layer),[null]);
+  const pads = [pad('p',['RECT',mil(2),mil(.2)],1,90)];
+  near(hits(id,{pads,lines:[track('b','B',1.2)]})[0].evidence.actualClearanceMm,.1);
+  assert.equal(hits(id,{vias:[via('v',1,.32)],lines:[track('b','B',0)]}).length,1);
+  const [complex] = hits(id,{pads:[pad('p',['POLYGON'])],lines:[track('b','B',0)]});
+  assert.equal(complex.confidence,'low');
+  assert.ok(complex.uncoveredReasons.includes('COMPLEX_PAD_SHAPE'));
+});
+
+test('zero clearance excludes tangent copper and includes penetration', () => {
+  for (const kind of ['RECT','OVAL','ELLIPSE','CIRCLE']) {
+    const pads = [pad('p',[kind,mil(2),mil(1)])];
+    const y = kind === 'CIRCLE' ? 1.1 : .6;
+    for (const delta of [0,-.01]) assert.equal(hits('NET_CLEARANCE_VIOLATION',
+      {pads,lines:[track('b','B',y+delta)]},{minClearanceMm:0}).length,Number(delta < 0));
+  }
+});
+
+test('neckdown clusters use local trunk or explicit minimum and length', () => {
+  const id = 'EXCESSIVE_NECKDOWN_LENGTH';
+  const fan = x => path([[0,0],[x/2,0],[x,0],[4,0]]).map((l,i) => ({...l,lineWidth:mil(i === 2 ? 1 : .25)}));
+  assert.deepEqual(hits(id,{lines:fan(.8)}),[]);
+  const [f] = hits(id,{lines:fan(2)});
+  assert.deepEqual(f.primitiveIds,['l0','l1']);
+  near(f.evidence.neckdownLengthMm,2);
+  near(f.evidence.referenceTrunkWidthMm,1);
+  const lines = [track('a','OUT1',0,.3)];
+  assert.deepEqual(hits(id,{lines}),[]);
+  const minNetWidthsMm = {OUT1:{minWidthMm:1,maxNeckdownMm:1}};
+  assert.equal(hits(id,{lines},{minNetWidthsMm})[0].evidence.maxAllowedLengthMm,1);
+});
+
+test('engineering options reject invalid distances, ratios and maps', () => {
+  for (const options of [{minDrillClearanceMm:-1},{sameNetMinDrillClearanceMm:null},{minClearanceMm:Infinity},
+    {netClearancesMm:{A:0}},{maxNeckdownLengthMm:0},{neckdownRatio:1},{minNetWidthsMm:[]},
+    {minNetWidthsMm:{A:{minWidthMm:1,maxNeckdownMm:-1}}},{minNetWidthsMm:{A:NaN}}])
+    assert.throws(() => check({},options),{message:'INVALID_RULE_OPTIONS'});
+});
+
+test('large endpoint grid preserves bridged cycles, peels a long tail and ignores zero length', () => {
+  const tail = path(Array.from({length:50},(_,i) => [0,-i]),1,'tail');
+  const core = path([[0,0],[1,0],[0,0],[0,2],[1,2],[0,2]]);
+  const lines = [...tail,...core,...path([[1,2],[1,2]],1,'zero')];
+  const loops = hits('SAME_NET_REDUNDANT_LOOP',{lines});
+  assert.deepEqual(loops.map(f => f.primitiveIds),[['l0','l1','l2','l3','l4']]);
+  assert.equal(loops[0].evidence.cycleCount,2);
+});
+
+test('rotated ellipse and stadium use distinct support distances against a track', () => {
+  const lines = [{...track('b','B',0),startX:mil(-2)}];
+  for (const [kind,radius] of [['ELLIPSE',Math.sqrt(.52)],['OVAL',.8/Math.SQRT2+.2]]) {
+    const pads = [{...pad('p',[kind,mil(2),mil(.4)],1,45),y:mil(radius+.2)}];
+    const [f] = hits('NET_CLEARANCE_VIOLATION',{lines,pads});
+    near(f.evidence.actualClearanceMm,.1);
+  }
+});
+
+test('blind via spans are excluded from copper while through pads reach the opposite side', () => {
+  const id = 'NET_CLEARANCE_VIOLATION', lines = [track('b','B',0,.2,2)];
+  assert.deepEqual(hits(id,{lines,vias:[{...via('v'),viaType:1}]}),[]);
+  const pads = [{...pad('p',['CIRCLE',20],12),hole:['ROUND',10]}];
+  assert.deepEqual(hits(id,{lines,pads}).map(f => f.layer),[2]);
 });

@@ -106,7 +106,7 @@ test('0.5 mm pitch rotated pads leave a precise narrow channel', () => {
     const r = planTrackRepairs(m,options);
     assert.equal(r.proposals[0].candidateIndex,1);
     assert.deepEqual(r.combinedPatch.addLines[0].end[1],0);
-    assert.equal(evaluateRules(patched(m,r.combinedPatch)).findings.length,0);
+    assert.equal(evaluateRules(patched(m,r.combinedPatch),{minClearanceMm:0.1}).findings.length,0);
     m.pads[0].y += 0.001;
     assert.equal(planTrackRepairs(m,options).proposals[0].candidateIndex,2);
   }
