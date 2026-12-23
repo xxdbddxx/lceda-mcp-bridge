@@ -1,10 +1,11 @@
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import path from 'node:path';
 import { boardModel } from './board.mjs';
 
 const cmp = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const string = s => typeof s === 'string' && s.length > 0;
 
-export function parseEprj3Log(text) {
-  const docs = new Map();
+function mergeLog(docs,text) {
   let current, client;
   const lines = text.replace(/^\uFEFF/,'').trimEnd().split(/\r?\n/);
   // The official PCB1 sample omits the final terminator on its last tombstone.
@@ -42,6 +43,11 @@ export function parseEprj3Log(text) {
         current.records.set(key,{type,id,ticket,client,payload});
     }
   }
+}
+
+export function parseEprj3Log(input) {
+  const docs = new Map();
+  for (const text of Array.isArray(input) ? input : [input]) mergeLog(docs,text);
   const documents = [...docs.values()].sort((a,b) => cmp(a.docType,b.docType) || cmp(a.uuid,b.uuid))
     .map(({uuid,docType,records}) => {
       const live = [...records.values()].filter(r => r.payload)
@@ -57,16 +63,16 @@ const netOf = p => p.netName ?? p.net ?? '';
 const base = (primitiveId,p) => ({primitiveId,net:netOf(p),layer:p.layerId,primitiveLock:p.locked ?? false});
 const tenth = n => Math.round(n*10)/10;
 
-function pad(id,p) {
+function pad(id,p,precision) {
   const {defaultPad:s,hole:h} = p;
-  const shape = [s.padType,tenth(s.width),tenth(s.height)];
+  const shape = [s.padType,precision(s.width),precision(s.height)];
   if (s.padType === 'RECT') shape.push(s.radius ?? 0);
   return {...base(id,p),net:netOf(p) || null,padNumber:String(p.num ?? ''),
-    x:tenth(p.centerX),y:tenth(p.centerY),rotation:p.padAngle ?? 0,pad:shape,
+    x:precision(p.centerX),y:precision(p.centerY),rotation:p.padAngle ?? 0,pad:shape,
     hole:!h ? null : h.holeType === 'ROUND' ? ['ROUND',h.width] : [h.holeType,h.width,h.height]};
 }
 
-function placements(rows,documents) {
+function placements(rows,documents,precision) {
   const footprints = new Map(documents.filter(d => d.docType === 'FOOTPRINT').map(d => [d.uuid,d.recordsByType.PAD ?? []]));
   const attrs = new Map(), bindings = new Map(), owners = new Map();
   for (const {payload:p} of rows.ATTR ?? []) {
@@ -89,7 +95,7 @@ function placements(rows,documents) {
       if (!owners.has(owner)) throw Error('MISSING_PAD_OWNER');
       owners.get(owner).push({primitiveId:id});
     }
-    return pad(id,p);
+    return pad(id,p,precision);
   });
   const explicit = new Set(pads.map(p => p.primitiveId));
   // Instantiate only pads of an explicitly referenced footprint, in board coordinates.
@@ -105,15 +111,24 @@ function placements(rows,documents) {
       pads.push(pad(key,{...p,netName:bindings.get(key) ?? '',
         layerId:bottom && [1,2].includes(p.layerId) ? 3-p.layerId : p.layerId,
         centerX:c.x+x*Math.cos(rad)-y*Math.sin(rad),centerY:c.y+x*Math.sin(rad)+y*Math.cos(rad),
-        padAngle:(angle+(bottom ? -1 : 1)*(p.padAngle ?? 0)+360)%360}));
+        padAngle:(angle+(bottom ? -1 : 1)*(p.padAngle ?? 0)+360)%360},precision));
       owners.get(id).push({primitiveId:key});
     }
   }
   return {components,pads};
 }
 
-export function parseEpcb2ToBoard(text,{documentUuid} = {}) {
-  const {documents} = parseEprj3Log(text);
+function padPrecision({sdkPadQuantization = true}) {
+  if (typeof sdkPadQuantization !== 'boolean') throw Error('INVALID_EPRJ3_OPTIONS');
+  return sdkPadQuantization ? tenth : n => n;
+}
+
+export function parseEpcb2ToBoard(text,options = {}) {
+  const precision = padPrecision(options);
+  return buildBoard(parseEprj3Log(text).documents,options.documentUuid,precision);
+}
+
+function buildBoard(documents,documentUuid,precision) {
   const boards = documents.filter(d => d.docType === 'PCB' && (documentUuid === undefined || d.uuid === documentUuid));
   if (!boards.length) throw Error('PCB_DOCUMENT_NOT_FOUND');
   if (boards.length > 1) throw Error('MULTIPLE_PCB_DOCUMENTS');
@@ -122,7 +137,7 @@ export function parseEpcb2ToBoard(text,{documentUuid} = {}) {
     .filter(p => p.use === true && /^(TOP|BOTTOM|SIGNAL|PLANE|COPPER|INNER(?:_.*)?)$/.test(p.layerType))
     .map(p => p.layerId))].sort((a,b) => a-b);
   if (!copperLayerIds.length) throw Error('NO_ACTIVE_COPPER_LAYERS');
-  const {components,pads} = placements(r,documents);
+  const {components,pads} = placements(r,documents,precision);
   const lines = (r.LINE ?? []).map(({id,payload:p}) => ({...p,...base(id,p),lineWidth:p.width}));
   const vias = (r.VIA ?? []).map(({id,payload:p}) => ({...base(id,p),x:p.centerX,y:p.centerY,
     diameter:p.viaDiameter,holeDiameter:p.holeDiameter,designRuleBlindViaName:p.ruleName || undefined,
@@ -139,4 +154,83 @@ export function parseEpcb2ToBoard(text,{documentUuid} = {}) {
   return {schema:'lceda.eprj3-board/v1',source:'eprj3-offline-log',documentUuid:uuid,
     stats:{totalDocuments:documents.length,liveRecords:liveCount,deletedRecords:deletedCount},
     model:boardModel({documentUuid:uuid,nets,components,board})};
+}
+
+const logs = new Set(['.epcb2','.efoo2','.elib2','.esym2','.esch2','.epan2']);
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const invalidProject = () => { throw Error('INVALID_EPRJ3_PROJECT'); };
+
+async function checkedStat(file) {
+  const stat = await lstat(file).catch(error => {
+    if (['ENOENT','ENOTDIR'].includes(error.code)) invalidProject();
+    throw error;
+  });
+  if (stat.isSymbolicLink()) throw Error('SYMLINK_NOT_ALLOWED');
+  return stat;
+}
+
+async function readProject(projectPath) {
+  if (!string(projectPath)) invalidProject();
+  const target = path.resolve(projectPath);
+  const stat = await checkedStat(target);
+  const root = stat.isDirectory() ? target : path.dirname(target);
+  if (stat.isFile()) await checkedStat(root);
+  if (!stat.isDirectory() && (!stat.isFile() || path.extname(target).toLowerCase() !== '.eprj3')) invalidProject();
+  const manifests = [], logFiles = [];
+  async function scan(prefix) {
+    for (const name of (await readdir(path.join(root,prefix))).sort()) {
+      const relative = prefix+name, entry = await checkedStat(path.join(root,relative));
+      if (entry.isDirectory()) await scan(relative+'/');
+      if (!entry.isFile()) continue;
+      const ext = path.extname(name).toLowerCase();
+      if (!prefix && ext === '.eprj3') manifests.push(name);
+      if (logs.has(ext)) logFiles.push(relative);
+    }
+  }
+  await scan('');
+  if (!manifests.length) invalidProject();
+  if (manifests.length > 1) throw Error('MULTIPLE_EPRJ3_MANIFESTS');
+  const manifestPath = path.join(root,manifests[0]);
+  const json = await readFile(manifestPath,'utf8');
+  let manifest;
+  try { manifest = JSON.parse(json.replace(/^\uFEFF/,'')); } catch { invalidProject(); }
+  if (!object(manifest)) invalidProject();
+  if ('format' in manifest && manifest.format !== 'folder') throw Error('UNSUPPORTED_EPRJ3_FORMAT');
+  const {profile = {}} = manifest;
+  if (!object(profile)) invalidProject();
+  const {pcbs = {}} = profile;
+  if (!object(pcbs) && !Array.isArray(pcbs)) invalidProject();
+  const declaredPcbs = Object.entries(pcbs).map(([key,p]) => {
+    if (!object(p)) invalidProject();
+    const {uuid = Array.isArray(pcbs) ? undefined : key,title = '',board} = p;
+    if (!string(uuid) || typeof title !== 'string' || (board != null && typeof board !== 'string')) invalidProject();
+    return {uuid,title,boardUuid:board || null};
+  }).sort((a,b) => cmp(a.uuid,b.uuid));
+  const streams = [];
+  for (const file of logFiles.sort()) streams.push(await readFile(path.join(root,file),'utf8'));
+  const {documents} = parseEprj3Log(streams);
+  return {projectName:String(manifest.name ?? ''),manifestPath,logFiles,declaredPcbs,documents};
+}
+
+export async function inspectEprj3Project(projectPath) {
+  const {documents,...project} = await readProject(projectPath);
+  const pcbDocuments = documents.filter(d => d.docType === 'PCB')
+    .map(({uuid,liveCount,deletedCount}) => ({uuid,liveCount,deletedCount}));
+  return {schema:'lceda.eprj3-index/v1',...project,pcbDocuments};
+}
+
+export async function loadEprj3Project(projectPath,options = {}) {
+  const precision = padPrecision(options);
+  const {documents,...project} = await readProject(projectPath);
+  let {documentUuid,pcbTitle} = options;
+  if (pcbTitle !== undefined) {
+    const matches = project.declaredPcbs.filter(p => p.title === pcbTitle);
+    if (matches.length > 1) throw Error('MULTIPLE_PCB_DOCUMENTS');
+    if (!matches.length || (documentUuid !== undefined && documentUuid !== matches[0].uuid))
+      throw Error('PCB_DOCUMENT_NOT_FOUND');
+    documentUuid = matches[0].uuid;
+  }
+  const board = buildBoard(documents,documentUuid,precision);
+  return {schema:'lceda.eprj3-project/v1',source:'eprj3-project-folder',...project,
+    documentUuid:board.documentUuid,stats:{logFileCount:project.logFiles.length,...board.stats},model:board.model};
 }

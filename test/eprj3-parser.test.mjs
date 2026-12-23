@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseEprj3Log, parseEpcb2ToBoard } from '../src/core/eprj3-parser.mjs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inspectEprj3Project, loadEprj3Project, parseEprj3Log, parseEpcb2ToBoard } from '../src/core/eprj3-parser.mjs';
 import { boardModel } from '../src/core/board.mjs';
 import { analyzeTopology } from '../src/core/topology.mjs';
 import { evaluateRules } from '../src/core/rules.mjs';
@@ -84,6 +88,98 @@ test('active copper, via dimensions and opaque native geometry',() => {
 });
 
 const pcb = new URL('../work/phase1/official/pcb/PCB1.epcb2',import.meta.url);
+
+async function fixture(run) {
+  const root = await mkdtemp(path.join(tmpdir(),'eprj3-'));
+  const put = async (name,data) => {
+    const file = path.join(root,name);
+    await mkdir(path.dirname(file),{recursive:true});
+    await writeFile(file,data);
+    return file;
+  };
+  try { await run(root,put); }
+  finally { await rm(root,{recursive:true,force:true}); }
+}
+
+test('folder joins library and PCB with later updates and tombstones',() => fixture(async (root,put) => {
+  await put('demo.eprj3','\uFEFF{"format":"folder"}');
+  await put('lib/pkg.efoo2',head('f','FOOTPRINT')+row('PAD','pin',pad)+row('PAD','gone',pad));
+  await put('pcb/Board.epcb2',head()+layer+row('COMPONENT','c',{layerId:1,x:100,y:200,angle:90})+
+    row('ATTR','a',{parentId:'c',key:'Footprint',value:'f'}));
+  await put('z.elib2','\uFEFF'+head('f','FOOTPRINT')+row('PAD','pin',{...pad,centerX:19.68504},2)+
+    row('PAD','gone',null,3));
+  const project = await loadEprj3Project(root);
+  assert.deepEqual(project.logFiles,['lib/pkg.efoo2','pcb/Board.epcb2','z.elib2']);
+  assert.deepEqual(project.stats,{logFileCount:3,totalDocuments:2,liveRecords:3,deletedRecords:0});
+  assert.deepEqual(project.model.pads.map(p => [p.id,p.x,p.y]),[['cpin',100*0.0254,219.7*0.0254]]);
+  const exact = await loadEprj3Project(root,{sdkPadQuantization:false});
+  assert.equal(exact.model.pads[0].y,(200+19.68504)*0.0254);
+  await assert.rejects(loadEprj3Project(root,{sdkPadQuantization:0}),/INVALID_EPRJ3_OPTIONS/);
+}));
+
+test('file boundaries reset context and preserve client ordering and DELETE_DOC',() => {
+  const a = head('p','PCB','z')+row('LINE','x',line)+head('old');
+  const b = head()+row('LINE','x',null)+row('DELETE_DOC',undefined,{uuid:'old'});
+  assert.deepEqual(parseEprj3Log([a,b]),parseEprj3Log(head('p','PCB','z')+row('LINE','x',line)));
+  assert.throws(() => parseEprj3Log([a,layer]),/INVALID_EPRJ3_LINE/);
+});
+
+test('index lists multiple PCBs and loader selects by UUID or unambiguous title',() => fixture(async (root,put) => {
+  const manifest = title => JSON.stringify({name:'Demo',profile:{pcbs:{b:{title},a:{title:'PCB1',board:'A'}}}});
+  const file = await put('demo.eprj3',manifest('PCB2'));
+  await put('boards.epcb2',head('b')+layer+row('LINE','x',null)+head('a')+layer);
+  const index = await inspectEprj3Project(file);
+  assert.deepEqual(index.declaredPcbs,[{uuid:'a',title:'PCB1',boardUuid:'A'},{uuid:'b',title:'PCB2',boardUuid:null}]);
+  assert.deepEqual(index.pcbDocuments,[{uuid:'a',liveCount:1,deletedCount:0},{uuid:'b',liveCount:1,deletedCount:1}]);
+  await assert.rejects(loadEprj3Project(root),/MULTIPLE_PCB_DOCUMENTS/);
+  assert.equal((await loadEprj3Project(file,{documentUuid:'a'})).documentUuid,'a');
+  assert.equal((await loadEprj3Project(root,{pcbTitle:'PCB2'})).documentUuid,'b');
+  await assert.rejects(loadEprj3Project(root,{pcbTitle:'missing'}),/PCB_DOCUMENT_NOT_FOUND/);
+  await put('demo.eprj3',manifest('PCB1'));
+  await assert.rejects(loadEprj3Project(root,{pcbTitle:'PCB1'}),/MULTIPLE_PCB_DOCUMENTS/);
+}));
+
+test('explicit pad centers and dimensions support unrounded mil values',() => {
+  const n = 19.68504;
+  const log = head()+layer+row('PAD','p',{...pad,centerX:n,centerY:-n,defaultPad:{padType:'RECT',width:n,height:n}});
+  for (const [options,value] of [[{},19.7],[{sdkPadQuantization:true},19.7],[{sdkPadQuantization:false},n]]) {
+    const [p] = parseEpcb2ToBoard(log,options).model.pads;
+    assert.deepEqual([p.x,p.y,p.shapeRawMil],[value*0.0254,-value*0.0254,['RECT',value,value,0]]);
+  }
+  assert.throws(() => parseEpcb2ToBoard(log,{sdkPadQuantization:'true'}),/INVALID_EPRJ3_OPTIONS/);
+});
+
+test('rejects missing, malformed, unsupported and ambiguous manifests',() => fixture(async (root,put) => {
+  await assert.rejects(loadEprj3Project(path.join(root,'missing')),/INVALID_EPRJ3_PROJECT/);
+  await assert.rejects(loadEprj3Project(root),/INVALID_EPRJ3_PROJECT/);
+  for (const data of ['{','[]','{"profile":{"pcbs":1}}']) {
+    await put('a.eprj3',data);
+    await assert.rejects(loadEprj3Project(root),/INVALID_EPRJ3_PROJECT/);
+  }
+  await put('a.eprj3','{"format":"archive"}');
+  await assert.rejects(loadEprj3Project(root),/UNSUPPORTED_EPRJ3_FORMAT/);
+  await put('a.eprj3','{}');
+  await assert.rejects(loadEprj3Project(root),/PCB_DOCUMENT_NOT_FOUND/);
+  await put('b.eprj3','{}');
+  await assert.rejects(inspectEprj3Project(root),/MULTIPLE_EPRJ3_MANIFESTS/);
+}));
+
+test('rejects junctions at entry and inside unrelated folders',() => fixture(async (root,put) => {
+  await put('demo.eprj3','{}');
+  await put('nested/file.txt','');
+  const link = path.join(root,'nested','link');
+  await symlink(root,link,'junction');
+  await assert.rejects(loadEprj3Project(root),/SYMLINK_NOT_ALLOWED/);
+  await assert.rejects(inspectEprj3Project(link),/SYMLINK_NOT_ALLOWED/);
+}));
+
+const official = fileURLToPath(new URL('../',pcb));
+test('official folder matches standalone PCB1',{skip:!existsSync(path.join(official,'eprj3-example.eprj3'))},async () => {
+  const project = await loadEprj3Project(official);
+  const expected = parseEpcb2ToBoard(readFileSync(pcb,'utf8'));
+  assert.deepEqual(project.model,expected.model);
+  assert.deepEqual(project.stats,{logFileCount:1,...expected.stats});
+});
 const raw = new URL('../work/phase1/raw.json',import.meta.url);
 test('official PCB1 matches client snapshot, topology and rules',{skip:!existsSync(pcb) || !existsSync(raw)},() => {
   const {model:m} = parseEpcb2ToBoard(readFileSync(pcb,'utf8'));

@@ -3,7 +3,7 @@ import { officialCli } from './adapters/official-cli.mjs';
 import { boardModel, modelPage } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
 import { evaluateRules } from './core/rules.mjs';
-import { parseEpcb2ToBoard } from './core/eprj3-parser.mjs';
+import { inspectEprj3Project, loadEprj3Project, parseEpcb2ToBoard } from './core/eprj3-parser.mjs';
 
 const cli = officialCli();
 async function inspect([action, ...args]) {
@@ -16,6 +16,14 @@ async function inspect([action, ...args]) {
     const model = boardModel(raw);
     if (action === 'snapshot') return raw;
     return action === 'summary' ? modelPage(model) : model;
+  }
+  if (action === 'eprj3-list' && args.length === 1) return inspectEprj3Project(args[0]);
+  if (action === 'eprj3' && [1,2].includes(args.length)) {
+    const [target,documentUuid] = args;
+    const {projectName,declaredPcbs,logFiles,stats,model} = await loadEprj3Project(target,documentUuid ? {documentUuid} : {});
+    const topology = analyzeTopology(model);
+    return {project:{projectName,declaredPcbs,logFiles,stats},board:modelPage(model),topology,
+      rules:evaluateRules(model,{topologyResult:topology})};
   }
   if (action === 'epcb2' && args.length === 1) {
     const {stats,model} = parseEpcb2ToBoard(await readFile(args[0],'utf8'));
@@ -30,7 +38,7 @@ async function inspect([action, ...args]) {
     const topology = analyzeTopology(model);
     return {board:modelPage(model),topology,rules:evaluateRules(model,{topologyResult:topology})};
   }
-  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | epcb2 FILE.epcb2 | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID');
+  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | epcb2 FILE.epcb2 | eprj3 PROJECT_DIR_OR_FILE.eprj3 [PCB_UUID] | eprj3-list PROJECT_DIR_OR_FILE.eprj3 | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID');
 }
 
 try {
