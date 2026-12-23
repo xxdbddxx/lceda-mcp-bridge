@@ -96,6 +96,16 @@ test('the fixed editor reader uses separate arguments and catches active-tab cha
     return Function('eda','__CLI__',code)(eda,{args:params});
   });
   assert.equal((await cli.snapshot('s','d')).board.rawUnits, 'mil');
+  assert.equal('poured' in (await cli.snapshot('s','d')).board,false);
+  const rings = [['R',0,0,100,100],[10,10,10,20,20,20]];
+  eda.pcb_PrimitivePoured = {getAll:async () => [{
+    getState_PrimitiveId:() => 'cu',getState_PourPrimitiveId:() => 'q',getState_Layer:() => 1,
+    getState_PourFills:() => [{id:7,fill:true,lineWidth:2,path:{getSourceStrictComplex:() => rings}}],
+  },{primitiveId:'b',pourPrimitiveId:'q',layer:2,pourFills:[{fill:false,rings}]}]};
+  assert.deepEqual((await cli.snapshot('s','d')).board.poured,[
+    {primitiveId:'cu',pourPrimitiveId:'q',layer:1,fills:[{id:'7',fill:true,lineWidth:2,rings}]},
+    {primitiveId:'b',pourPrimitiveId:'q',layer:2,fills:[{id:'',fill:false,lineWidth:0,rings}]},
+  ]);
   const layers = [null,{id:16,type:'SIGNAL',layerStatus:0},{id:3,type:'SILKSCREEN'},
     {id:4,type:'OTHER'},{id:0,type:'SIGNAL'},{id:1.5,type:'PLANE'}];
   eda.pcb_Layer.getAllLayers = async () => layers;

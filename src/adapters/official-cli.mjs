@@ -152,6 +152,17 @@ async function invokeActive(eda, args) {
     lines: 'Line', vias: 'Via', pads: 'Pad', arcs: 'Arc', polylines: 'Polyline',
     pours: 'Pour', fills: 'Fill', regions: 'Region',
   })) board[key] = await eda['pcb_Primitive' + name].getAll();
+  if (typeof eda.pcb_PrimitivePoured?.getAll === 'function') {
+    board.poured = (await eda.pcb_PrimitivePoured.getAll()).map(p => ({
+      primitiveId:p.primitiveId ?? p.getState_PrimitiveId(),
+      pourPrimitiveId:p.pourPrimitiveId ?? p.getState_PourPrimitiveId(),
+      layer:p.layer ?? p.getState_Layer(),
+      fills:(p.pourFills ?? p.getState_PourFills?.() ?? []).map(f => ({
+        id:String(f.id ?? ''),fill:Boolean(f.fill),lineWidth:Number(f.lineWidth ?? 0),
+        rings:f.path?.getSourceStrictComplex?.() ?? (Array.isArray(f.rings) ? f.rings : []),
+      })),
+    }));
+  }
   const nets = await eda.pcb_Net.getAllNetsName();
   const components = [];
   for (const c of await eda.pcb_PrimitiveComponent.getAll()) {

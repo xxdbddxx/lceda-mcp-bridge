@@ -22,6 +22,7 @@ const snapshot = z.object({
     lines: z.array(geometry.shape.lines.element.merge(primitive).extend({layer})),
     vias: z.array(geometry.shape.vias.element.merge(primitive)),
     pads: z.array(pad), arcs: opaque, polylines: opaque,
+    poured:z.array(primitive.extend({pourPrimitiveId:id,layer,fills:z.array(z.unknown())})).optional(),
     pours: opaque, fills: opaque, regions: opaque,
   }),
 });
@@ -71,12 +72,15 @@ export function boardModel(input) {
     board[key].forEach(check);
     rawMil[key] = board[key].sort((a,b) => a.primitiveId < b.primitiveId ? -1 : 1);
   }
+  board.poured?.forEach(check);
+  board.poured?.sort((a,b) => a.primitiveId < b.primitiveId ? -1 : 1);
   const declared = new Set(nets.filter(Boolean));
   const observed = new Set([...lines,...vias,...pads,...Object.values(rawMil).flat()]
     .map(o => o.net).filter(n => typeof n === 'string' && n));
   return {
     schema:'lceda.board/v1', units:'mm', documentUuid, copperLayers:board.copperLayers,
     ...(board.copperLayerIds && {copperLayerIds:[...new Set(board.copperLayerIds)].sort((a,b) => a-b)}),
+    ...(board.poured && {pouredMil:board.poured}),
     nets:[...new Set([...declared,...observed])].sort(),
     undeclaredNets:[...observed].filter(net => !declared.has(net)).sort(),
     components:sortIds(parts), pads:sortIds(pads), lines:sortIds(lines), vias:sortIds(vias), rawMil,

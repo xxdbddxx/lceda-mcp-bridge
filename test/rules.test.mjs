@@ -180,3 +180,11 @@ test('repeat and shuffled models serialize identically without mutation', () => 
   }
   assert.deepEqual(m,before);
 });
+
+test('80 by 20 mil stadium includes shoulders and excludes bounding corners', () => {
+  const r = 10*0.0254, hx = 30*0.0254;
+  const result = check({pads:[pad('p',['OVAL',80,20])],
+    vias:[via('shoulder',hx,0.9*r),via('corner',hx+0.9*r,0.9*r)]});
+  assert.deepEqual(result.findings.map(f => f.evidence.viaId),['shoulder']);
+  near(result.findings[0].evidence.padAreaMm2,4*hx*r+Math.PI*r*r);
+});

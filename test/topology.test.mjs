@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boardModel } from '../src/core/board.mjs';
+import { boardFingerprint } from '../src/core/edit-guard.mjs';
 import { analyzeTopology } from '../src/core/topology.mjs';
 
 const native = {copperLayerIds:[15,2,1,15]};
@@ -39,7 +40,7 @@ test('endpoints, T junctions, crossings, overlap and rotated pads form one compo
 });
 
 test('same name and nearby endpoints do not bridge a gap outside tolerance', () => {
-  const board = {lines:[line('z',0,0,10,0),line('a',10.01,0,20,0)]};
+  const board = {lines:[line('z',0,0,10,0),line('a',20.01,0,30,0)]};
   const result = analyze(board);
   assert.equal(result.nets[0].status,'disconnected');
   assert.equal(result.nets[0].knownGeometryConnected,false);
@@ -95,7 +96,7 @@ test('opaque copper prevents claims even when known traces connect', () => {
 });
 
 test('non-copper lines and pads are excluded from the graph', () => {
-  const result = analyze({lines:[line('a',0,0,10,0),line('b',20,0,30,0),line('s',10,0,20,0,3),
+  const result = analyze({lines:[line('a',0,0,10,0),line('b',22,0,30,0),line('s',10,0,22,0,3),
     {...line('u',10,0,20,0),net:''}],pads:[pad('p',15,0,['CIRCLE',40],3)]});
   assert.deepEqual(result.anomalies.nonCopperLines,[{id:'s',layer:3,net:'N'}]);
   assert.deepEqual(result.anomalies.nonCopperPads,[{id:'p',layer:3,net:'N'}]);
@@ -130,7 +131,7 @@ test('ownership, unassigned objects, duplicate designators and undeclared nets s
 test('complex and malformed pads only touch at their centers', () => {
   for (const shape of [['POLYGON',100,100],['RECT',0,20],['CIRCLE','40'],['OVAL',20]]) {
     const pads = [pad('p',0,0,shape)];
-    const [net] = analyze({pads,lines:[line('l',1,0,100,0)]}).nets;
+    const [net] = analyze({pads,lines:[line('l',6,0,100,0)]}).nets;
     assert.equal(net.status,'unknown');
     assert.deepEqual(net.unknownReasons,['COMPLEX_PAD_SHAPE']);
     assert.deepEqual(net.opaqueIds.pads,['p']);
@@ -143,7 +144,7 @@ test('pad edges meet vias and pads without center containment, curved corners st
   const pads = [pad('r',0,0,['RECT',20,20]),pad('e',19,0,['OVAL',20,10])];
   assert.equal(analyze({pads,vias:[via('v',38,0)]}).nets[0].status,'connected');
   const oval = pad('o',0,0,['ELLIPSE',40,10],1,90);
-  assert.equal(analyze({pads:[oval],lines:[line('l',4,18,20,18)]}).nets[0].status,'disconnected');
+  assert.equal(analyze({pads:[oval],lines:[line('l',9,18,20,18)]}).nets[0].status,'disconnected');
 });
 
 test('only explicit layer tables permit complete coverage', () => {
@@ -198,4 +199,83 @@ test('explicit options override native model layers, which override inference', 
   assert.deepEqual(analyzeTopology(model,native).copperLayerIds,[1,2,15]);
   for (const copperLayerIds of [[],[0],[2.5],null,'1'])
     assert.throws(() => analyzeTopology({...model,copperLayerIds},native),/INVALID_BOARD_MODEL/);
+});
+
+test('track capsules contact along sides and require finite positive widths', () => {
+  const wide = {...line('w',0,0,100,0),lineWidth:40};
+  for (const [gap,status] of [[-0.1,'connected'],[0.1,'disconnected']]) {
+    assert.equal(analyze({lines:[wide],pads:[pad('p',50,30+gap)]}).nets[0].status,status);
+    assert.equal(analyze({lines:[wide,line('b',20,25+gap,80,25+gap)]}).nets[0].status,status);
+  }
+  const m = boardModel(fixture({lines:[wide]}));
+  for (const width of [0,-1,Infinity,NaN,undefined]) {
+    m.lines[0].width = width;
+    assert.throws(() => analyzeTopology(m),/INVALID_BOARD_MODEL/);
+  }
+});
+
+test('rotated stadium shoulder extends beyond ellipse', () => {
+  for (const kind of ['OVAL','ELLIPSE']) {
+    const pads = [pad('p',0,0,[kind,80,20],1,90),pad('s',-9,30,['CIRCLE',1])];
+    assert.equal(analyze({pads}).nets[0].status,kind === 'OVAL' ? 'connected' : 'disconnected');
+  }
+});
+
+const solid = (...rings) => ({fill:true,lineWidth:0,rings});
+const outer = ['M',0,0,'L',0,100,200,100,200,0,'Z'];
+const plane = (...fills) => ({
+  pads:[25,175].map(x => ({...pad('p'+x,x,50),net:'GND'})),
+  pours:[{primitiveId:'q',net:'GND',layer:1}],
+  poured:[{primitiveId:'cu',pourPrimitiveId:'q',layer:1,fills}],
+});
+
+test('rebuilt copper connects pads and distinct fill islands stay separate', () => {
+  const result = analyze(plane(solid(outer)));
+  assert.equal(result.nets[0].status,'connected');
+  assert.deepEqual(result.coverage.unknownReasons,[]);
+  assert.equal(result.summary.canClaimFullyConnected,true);
+  const [net] = analyze(plane(solid(['R',0,0,90,100,0]),{...solid(['R',110,0,90,100]),id:'east'})).nets;
+  assert.equal(net.status,'disconnected');
+  assert.deepEqual(net.connectedComponents.map(c => c.nodeIds),[['cu#0','p25'],['cu#east','p175']]);
+});
+
+test('nonzero winding cancels only opposite rings and keeps copper inside a cutout isolated', () => {
+  const hole = [150,25,195,25,195,75,150,75];
+  const board = plane(solid(outer,hole),solid(['R',160,35,30,30]));
+  assert.equal(analyze(board).nets[0].status,'disconnected');
+  assert.equal(analyze(plane(solid(outer,hole))).nets[0].status,'disconnected');
+  assert.equal(analyze(plane(solid(outer,[150,25,150,75,195,75,195,25]))).nets[0].status,'connected');
+});
+
+test('stroked fill boundaries meet other fills, tracks and vias on shared layers', () => {
+  const board = plane({...solid(['R',0,0,90,100]),lineWidth:10},solid(['R',94,0,106,100]));
+  board.lines = [{...line('l',50,109,60,109),net:'GND'}];
+  board.vias = [{...via('v',-14,50),net:'GND'}];
+  assert.equal(analyze(board).nets[0].status,'connected');
+  board.lines[0].layer = 2;
+  assert.equal(analyze(board).nets[0].status,'disconnected');
+});
+
+test('missing, disabled or partially unsupported pours contribute no nodes', () => {
+  const board = plane(solid(outer)), [part] = board.poured;
+  for (const poured of [[],[{...part,layer:3}],[{...part,pourPrimitiveId:'other'}],[{...part,fills:[]}],
+    ...[solid(),solid(['R',0,0,50,50,1]),solid([0,0,'A',5,10,20,30]),solid([0,0,1,1,2]),
+      {...solid(outer),fill:false}].map(f => [{...part,fills:[solid(outer),f]}])]) {
+    const [net] = analyze({...board,poured}).nets;
+    assert.equal(net.status,'unknown');
+    assert.deepEqual(net.unknownReasons,['UNPARSED_POURS']);
+    assert.equal(net.knownGeometryConnected,false);
+  }
+});
+
+test('poured primitives are sorted, globally unique and fingerprinted', () => {
+  const board = plane(solid(outer));
+  board.poured.push({...board.poured[0],primitiveId:'a',layer:2});
+  const m = boardModel(fixture(board));
+  assert.deepEqual(m.pouredMil.map(p => p.primitiveId),['a','cu']);
+  const before = boardFingerprint(m).value;
+  m.pouredMil[0].fills = [];
+  assert.notEqual(boardFingerprint(m).value,before);
+  board.poured[0].primitiveId = 'q';
+  assert.throws(() => boardModel(fixture(board)),/DUPLICATE_PRIMITIVE_ID/);
 });

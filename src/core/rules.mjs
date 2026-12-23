@@ -47,12 +47,15 @@ function padGeometry(p) {
   }
   const rx = w*0.0127, ry = kind === 'CIRCLE' ? rx : h*0.0127;
   const angle = p.rotationDeg*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
+  const r = Math.min(rx,ry), hx = rx-r, hy = ry-r;
   function contains(x,y,tol) {
     const dx = x-p.x, dy = y-p.y;
     const u = Math.abs(c*dx+s*dy), v = Math.abs(c*dy-s*dx);
+    if (kind === 'OVAL') return Math.hypot(Math.max(0,u-hx),Math.max(0,v-hy)) <= r+tol;
     if (kind === 'RECT') return Math.hypot(Math.max(0,u-rx),Math.max(0,v-ry)) <= tol;
     return Math.hypot(u/(rx+tol),v/(ry+tol)) <= 1;
   }
+  if (kind === 'OVAL') return {kind,area:4*(hx+hy)*r+Math.PI*r*r,contains};
   return {kind,area:(kind === 'RECT' ? 4 : Math.PI)*rx*ry,contains};
 }
 

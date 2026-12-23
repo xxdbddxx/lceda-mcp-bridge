@@ -19,12 +19,12 @@ function closest(a,b) {
   return [a[0]+t*d[0],a[1]+t*d[1]];
 }
 
-function linesTouch({start:a,end:b},{start:c,end:d},tol) {
+function linesTouch({start:a,end:b,width:w},{start:c,end:d,width:h},tol) {
   const ab = sub(b,a), cd = sub(d,c);
   const ac = sub(c,a), ad = sub(d,a), bc = sub(c,b), bd = sub(d,b);
   if (cross(ab,ac)*cross(ab,ad) < 0 && cross(cd,ac)*cross(cd,bc) < 0) return true;
   return Math.min(length(closest(ac,ad)),length(closest(bc,bd)),
-    length(closest(ac,bc)),length(closest(ad,bd))) <= tol;
+    length(closest(ac,bc)),length(closest(ad,bd))) <= (w+h)/2+tol;
 }
 
 function padShape(p) {
@@ -39,7 +39,11 @@ function padShape(p) {
 // Extreme point in direction d. Rotate the direction into pad coordinates,
 // then rotate the local contact point back into board coordinates.
 function support(p,d) {
-  if (p.start) return dot(p.start,d) > dot(p.end,d) ? p.start : p.end;
+  if (p.start) {
+    const [x,y] = dot(p.start,d) > dot(p.end,d) ? p.start : p.end;
+    const k = p.width/2/length(d);
+    return [x+k*d[0],y+k*d[1]];
+  }
   const {x,y,c,s,rx,ry,kind,radius} = p;
   if (!kind) {
     const k = radius/length(d);
@@ -47,7 +51,12 @@ function support(p,d) {
   }
   const u = c*d[0]+s*d[1], v = c*d[1]-s*d[0];
   let a = rx*Math.sign(u), b = ry*Math.sign(v);
-  if (kind !== 'RECT') {
+  if (kind === 'OVAL') {
+    const r = Math.min(rx,ry), n = Math.hypot(u,v);
+    if (!n) return [x,y];
+    a = (rx-r)*Math.sign(u)+r*u/n;
+    b = (ry-r)*Math.sign(v)+r*v/n;
+  } else if (kind === 'ELLIPSE') {
     const scale = Math.hypot(rx*u,ry*v);
     a = rx*rx*u/scale;
     b = ry*ry*v/scale;
@@ -77,10 +86,97 @@ function shapesTouch(a,b,tol) {
   return false;
 }
 
+function parseRing(source) {
+  if (!Array.isArray(source)) return null;
+  const points = [];
+  if (source[0] === 'R') {
+    const [,x,y,w,h,...extra] = source;
+    if (![x,y,w,h,x+w,y+h].every(Number.isFinite) || !w || !h || extra.some(v => v !== 0)) return null;
+    points.push([x,y],[x+w,y],[x+w,y+h],[x,y+h]);
+  } else {
+    const end = source.length-(source.at(-1) === 'Z' ? 1 : 0);
+    for (let i = source[0] === 'M' ? 1 : 0; i < end;) {
+      if (source[i] === 'L') i++;
+      const x = source[i++], y = source[i++];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      points.push([x,y]);
+    }
+    const axis = points.find(([x,y]) => x !== points[0][0] || y !== points[0][1]);
+    if (!axis || !points.some(p => cross(sub(axis,points[0]),sub(p,points[0])) !== 0)) return null;
+  }
+  return points.map(([x,y]) => [x*0.0254,y*0.0254]);
+}
+
+function pourNodes(parts,copper) {
+  if (!parts?.length) return null;
+  const nodes = [];
+  for (const {primitiveId,layer,fills} of parts) {
+    if (!copper.has(layer) || !Array.isArray(fills) || !fills.length) return null;
+    for (const [i,f] of fills.entries()) {
+      if (f?.fill !== true || !Array.isArray(f.rings) || !f.rings.length ||
+          !Number.isFinite(f.lineWidth ?? 0)) return null;
+      const width = Math.max(0,f.lineWidth ?? 0)*0.0254;
+      const edges = [], vertices = [];
+      let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+      for (const source of f.rings) {
+        const ring = parseRing(source);
+        if (!ring) return null;
+        vertices.push(ring[0]);
+        let start = ring.at(-1);
+        for (const end of ring) {
+          const [x,y] = end;
+          left = Math.min(left,x); bottom = Math.min(bottom,y);
+          right = Math.max(right,x); top = Math.max(top,y);
+          if (start[0] !== x || start[1] !== y) edges.push({start,end,width});
+          start = end;
+        }
+      }
+      const r = width/2;
+      nodes.push({id:primitiveId+'#'+(f.id || i),layers:[layer],edges,vertices,
+        box:[left-r,bottom-r,right+r,top+r]});
+    }
+  }
+  return byId(nodes);
+}
+
+// Sum signed crossings across all rings so opposite windings cancel in holes.
+function pointInComplexPolygon([x,y],edges) {
+  let winding = 0;
+  for (const {start:[a,b],end:[c,d]} of edges) {
+    if ((b > y) === (d > y)) continue;
+    const side = (c-a)*(y-b)-(d-b)*(x-a);
+    if (d > b && side > 0) winding++;
+    if (d < b && side < 0) winding--;
+  }
+  return winding !== 0;
+}
+
+function overlaps([a,b,c,d],[x,y,u,v],tol) {
+  return x <= c+tol && y <= d+tol && a <= u+tol && b <= v+tol;
+}
+
+function touches(a,b,tol) {
+  if (!a.edges && !b.edges) return a.start && b.start ? linesTouch(a,b,tol) : shapesTouch(a,b,tol);
+  if (!a.edges) return touches(b,a,tol);
+  if (b.edges) {
+    if (a.vertices.some(p => pointInComplexPolygon(p,b.edges)) ||
+        b.vertices.some(p => pointInComplexPolygon(p,a.edges))) return true;
+    return a.edges.some(e => {
+      const box = bounds(e);
+      return overlaps(box,b.box,tol) && b.edges.some(f => overlaps(box,bounds(f),tol) && linesTouch(e,f,tol));
+    });
+  }
+  const box = bounds(b);
+  return pointInComplexPolygon(b.start ?? [b.x,b.y],a.edges) ||
+    a.edges.some(e => overlaps(bounds(e),box,tol) && touches(e,b,tol));
+}
+
 function bounds(p) {
+  if (p.box) return p.box;
   if (p.start) {
     const [x,y] = p.start, [u,v] = p.end;
-    return [Math.min(x,u),Math.min(y,v),Math.max(x,u),Math.max(y,v)];
+    const r = p.width/2;
+    return [Math.min(x,u)-r,Math.min(y,v)-r,Math.max(x,u)+r,Math.max(y,v)+r];
   }
   const r = p.radius ?? Math.hypot(p.rx,p.ry);
   return [p.x-r,p.y-r,p.x+r,p.y+r];
@@ -97,13 +193,11 @@ function components(nodes,tolerance) {
   }
   const boxes = nodes.map(bounds);
   for (const [i,a] of nodes.entries()) {
-    const [left,bottom,right,top] = boxes[i];
     for (let j = 0; j < i; j++) {
-      const [x,y,u,v] = boxes[j];
-      if (x > right+tolerance || y > top+tolerance || left > u+tolerance || bottom > v+tolerance) continue;
+      if (!overlaps(boxes[i],boxes[j],tolerance)) continue;
       const b = nodes[j];
       if (!a.layers.some(layer => b.layers.includes(layer)) || root(i) === root(j)) continue;
-      if (a.start && b.start ? linesTouch(a,b,tolerance) : shapesTouch(a,b,tolerance)) {
+      if (touches(a,b,tolerance)) {
         parent[root(i)] = root(j);
       }
     }
@@ -128,7 +222,7 @@ function validate(model) {
       !model.components.every(c => typeof c.designator === 'string') ||
       !model.pads.every(p => position(p) && layerId(p.layer) && Number.isFinite(p.rotationDeg) &&
         Array.isArray(p.shapeRawMil) && 'componentId' in p) ||
-      !model.lines.every(l => layerId(l.layer) && point(l.start) && point(l.end)) ||
+      !model.lines.every(l => layerId(l.layer) && positive(l.width) && point(l.start) && point(l.end)) ||
       !model.vias.every(v => position(v) && positive(v.diameter) && 'viaType' in v && 'blindRule' in v)) {
     throw Error('INVALID_BOARD_MODEL');
   }
@@ -211,11 +305,19 @@ export function analyzeTopology(model, options = {}) {
       row.nodes.push({...line,layers:[layer]});
     }
   }
+  const poured = Map.groupBy(model.pouredMil ?? [],p => p.pourPrimitiveId);
   for (const key of rawKeys) {
     for (const p of model.rawMil[key].toSorted((a,b) => compare(a.primitiveId,b.primitiveId))) {
       const layer = Number.isInteger(p.layer) ? p.layer : null;
       if (key === 'polylines' && layer !== null && !copper.has(layer)) continue;
       const net = typeof p.net === 'string' && p.net ? p.net : null;
+      if (key === 'pours' && net?.trim() && index.has(net)) {
+        const nodes = pourNodes(poured.get(p.primitiveId),copper);
+        if (nodes) {
+          for (const node of nodes) index.get(net).nodes.push(node);
+          continue;
+        }
+      }
       opaque(key.slice(0,-1),p.primitiveId,net,layer,'UNPARSED_'+key.toUpperCase());
     }
   }

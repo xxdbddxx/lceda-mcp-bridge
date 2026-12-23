@@ -14,6 +14,7 @@ const rows = items => items.map(stable).sort();
 // Sort primitive collections only. Polygon vertices and shape parameters are ordered.
 function fixed(m) {
   return {components:rows(m.components.map(c => ({...c,padIds:c.padIds?.toSorted()}))),pads:rows(m.pads),
+    pouredMil:m.pouredMil ? rows(m.pouredMil) : null,
     rawMil:Object.fromEntries(Object.entries(m.rawMil).map(([k,v]) => [k,Array.isArray(v) ? rows(v) : v]))};
 }
 
