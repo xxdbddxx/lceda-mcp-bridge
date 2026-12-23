@@ -57,3 +57,16 @@ test('missing fields and unsupported units cannot silently produce an empty boar
     assert.throws(() => boardModel(input));
   }
 });
+
+test('native copper ids are optional, normalized and omitted from pages', () => {
+  const input = fixture(), old = boardModel(input);
+  assert.equal('copperLayerIds' in old,false);
+  input.board.copperLayerIds = [16,2,15,1,2];
+  const model = boardModel(input);
+  assert.deepEqual(model.copperLayerIds,[1,2,15,16]);
+  assert.deepEqual(modelPage(model),modelPage(old));
+  for (const ids of [[],[0],[1.5],null]) {
+    input.board.copperLayerIds = ids;
+    assert.throws(() => boardModel(input));
+  }
+});

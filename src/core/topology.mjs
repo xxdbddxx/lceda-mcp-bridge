@@ -3,6 +3,7 @@ const unique = values => [...new Set(values)].sort();
 const numeric = values => [...new Set(values)].sort((a,b) => a-b);
 const positive = n => Number.isFinite(n) && n > 0;
 const layerId = n => Number.isInteger(n) && n > 0;
+const layerTable = ids => Array.isArray(ids) && ids.length && [...ids].every(layerId);
 const rawKeys = ['arcs','polylines','pours','fills'];
 const byId = rows => rows.toSorted((a,b) => compare(a.id,b.id));
 
@@ -119,6 +120,7 @@ function validate(model) {
   const position = p => Number.isFinite(p.x) && Number.isFinite(p.y);
   const hasId = p => typeof p?.id === 'string' && p.id.length > 0;
   if (model?.schema !== 'lceda.board/v1' || !layerId(model.copperLayers) ||
+      (model.copperLayerIds !== undefined && !layerTable(model.copperLayerIds)) ||
       !['nets','undeclaredNets'].every(k => Array.isArray(model[k]) && model[k].every(n => typeof n === 'string')) ||
       !['components','pads','lines','vias'].every(k => Array.isArray(model[k]) && model[k].every(hasId)) ||
       ![...rawKeys,'regions'].every(k => Array.isArray(model.rawMil?.[k]) &&
@@ -138,9 +140,9 @@ function validate(model) {
 
 export function analyzeTopology(model, options = {}) {
   validate(model);
-  const {copperLayerIds:ids,multiLayerId = 12,toleranceMm = 1e-4} = options;
+  const {copperLayerIds:ids = model.copperLayerIds,multiLayerId = 12,toleranceMm = 1e-4} = options;
   const native = ids !== undefined;
-  if ((native && (!Array.isArray(ids) || !ids.length || ![...ids].every(layerId))) ||
+  if ((native && !layerTable(ids)) ||
       !layerId(multiLayerId) || !Number.isFinite(toleranceMm) || toleranceMm < 0) {
     throw new Error('INVALID_TOPOLOGY_OPTIONS');
   }

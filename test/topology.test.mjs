@@ -188,3 +188,14 @@ test('reordering independent input collections preserves the complete result', (
   for (const rows of Object.values(input.board)) if (Array.isArray(rows)) rows.reverse();
   assert.deepEqual(analyzeTopology(boardModel(input),native),first);
 });
+
+test('explicit options override native model layers, which override inference', () => {
+  const model = boardModel(fixture({copperLayerIds:[16,2,1]}));
+  const result = analyzeTopology(model);
+  assert.equal(result.layerSource,'native-layer-table');
+  assert.deepEqual(result.copperLayerIds,[1,2,16]);
+  assert.deepEqual(result.coverage.unknownReasons,[]);
+  assert.deepEqual(analyzeTopology(model,native).copperLayerIds,[1,2,15]);
+  for (const copperLayerIds of [[],[0],[2.5],null,'1'])
+    assert.throws(() => analyzeTopology({...model,copperLayerIds},native),/INVALID_BOARD_MODEL/);
+});

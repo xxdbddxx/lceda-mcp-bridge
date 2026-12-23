@@ -39,6 +39,12 @@ test('the fixed editor reader uses separate arguments and catches active-tab cha
     return Function('eda','__CLI__',code)(eda,{args:params});
   });
   assert.equal((await cli.snapshot('s','d')).board.rawUnits, 'mil');
+  const layers = [null,{id:16,type:'SIGNAL',layerStatus:0},{id:3,type:'SILKSCREEN'},
+    {id:4,type:'OTHER'},{id:0,type:'SIGNAL'},{id:1.5,type:'PLANE'}];
+  eda.pcb_Layer.getAllLayers = async () => layers;
+  assert.equal('copperLayerIds' in (await cli.snapshot('s','d')).board,false);
+  layers.push({id:15,type:'PLANE',layerStatus:1},{id:1,type:'SIGNAL'},{id:1,type:'SIGNAL'});
+  assert.deepEqual((await cli.snapshot('s','d')).board.copperLayerIds,[1,15]);
   await assert.rejects(cli.snapshot('s','other'), /PCB_CHANGED/);
   eda.pcb_Net.getAllNetsName = async () => { tab = 'new'; return []; };
   await assert.rejects(cli.snapshot('s','d'), /PCB_CHANGED/);

@@ -18,6 +18,7 @@ const opaque = z.array(primitive.passthrough());
 const snapshot = z.object({
   documentUuid: id, nets: z.array(z.string()), components: z.array(component),
   board: geometry.extend({
+    copperLayerIds:z.array(layer).min(1).optional(),
     lines: z.array(geometry.shape.lines.element.merge(primitive).extend({layer})),
     vias: z.array(geometry.shape.vias.element.merge(primitive)),
     pads: z.array(pad), arcs: opaque, polylines: opaque,
@@ -75,6 +76,7 @@ export function boardModel(input) {
     .map(o => o.net).filter(n => typeof n === 'string' && n));
   return {
     schema:'lceda.board/v1', units:'mm', documentUuid, copperLayers:board.copperLayers,
+    ...(board.copperLayerIds && {copperLayerIds:[...new Set(board.copperLayerIds)].sort((a,b) => a-b)}),
     nets:[...new Set([...declared,...observed])].sort(),
     undeclaredNets:[...observed].filter(net => !declared.has(net)).sort(),
     components:sortIds(parts), pads:sortIds(pads), lines:sortIds(lines), vias:sortIds(vias), rawMil,

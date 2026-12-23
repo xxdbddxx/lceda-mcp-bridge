@@ -47,6 +47,12 @@ async function readActive(eda, args) {
   };
   guard(start);
   const board = { rawUnits: 'mil', copperLayers: await eda.pcb_Layer.getTheNumberOfCopperLayers() };
+  if (typeof eda.pcb_Layer.getAllLayers === 'function') {
+    const layers = await eda.pcb_Layer.getAllLayers();
+    const ids = layers.filter(l => l && l.layerStatus !== 0 && (l.type === 'SIGNAL' || l.type === 'PLANE') &&
+      Number.isInteger(l.id) && l.id > 0).map(l => l.id);
+    if (ids.length) board.copperLayerIds = [...new Set(ids)].sort((a,b) => a-b);
+  }
   for (const [key, name] of Object.entries({
     lines: 'Line', vias: 'Via', pads: 'Pad', arcs: 'Arc', polylines: 'Polyline',
     pours: 'Pour', fills: 'Fill', regions: 'Region',
