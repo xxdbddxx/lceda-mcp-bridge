@@ -1,0 +1,28 @@
+import { readFile } from 'node:fs/promises';
+import { officialCli } from './adapters/official-cli.mjs';
+import { boardModel, modelPage } from './core/board.mjs';
+
+const cli = officialCli();
+async function inspect([action, ...args]) {
+  if (action === 'doctor' && !args.length) return cli.doctor();
+  if (action === 'sessions' && !args.length) return cli.sessions();
+  if (action === 'document' && args.length === 1) return cli.document(args[0]);
+  if (['summary','model','snapshot'].includes(action) && args.length === 2) {
+    const raw = await cli.snapshot(...args);
+    const model = boardModel(raw);
+    if (action === 'snapshot') return raw;
+    return action === 'summary' ? modelPage(model) : model;
+  }
+  if (action === 'offline' && args.length === 1) {
+    const input = await readFile(args[0],'utf8');
+    return modelPage(boardModel(JSON.parse(input.replace(/^\uFEFF/,''))));
+  }
+  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | summary|model|snapshot SID UUID | offline SNAPSHOT.json');
+}
+
+try {
+  console.log(JSON.stringify(await inspect(process.argv.slice(2)),null,2));
+} catch (e) {
+  console.error(e instanceof SyntaxError ? 'INVALID_JSON' : e.message);
+  process.exitCode = 1;
+}

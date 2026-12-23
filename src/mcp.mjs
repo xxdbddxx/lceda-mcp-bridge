@@ -1,3 +1,4 @@
+import { registerModelTools } from './model-tools.mjs';
 import { reviewSession } from './review-session.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -61,5 +62,10 @@ for (const [name, description, schema, run] of [
     }
   });
 }
+
+registerModelTools(server, async (method, args) => {
+  await ensureBroker();
+  return (await rpc('/rpc', { method, args })).result;
+});
 
 await server.connect(new StdioServerTransport());
