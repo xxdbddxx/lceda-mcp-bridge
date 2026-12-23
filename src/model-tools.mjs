@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
+import { analyzeTopology } from './core/topology.mjs';
+import { evaluateRules } from './core/rules.mjs';
 import { bridgeSnapshot } from './adapters/bridge.mjs';
 import { officialCli } from './adapters/official-cli.mjs';
 
@@ -38,12 +40,55 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
       saved = {handle, model};
       return {handle, source:args.source, ...modelPage(model)};
     }, false);
+  function frozen({handle,documentUuid}) {
+    if (!saved || saved.handle !== handle || saved.model.documentUuid !== documentUuid)
+      throw Error('STALE_OR_MISMATCHED_MODEL');
+    return saved.model;
+  }
+  const page = {handle:z.string().uuid(),documentUuid:z.string().min(1),
+    offset:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(100).default(20)};
+  const layer = z.number().int().positive();
+  const analysis = {...page,copperLayerIds:z.array(layer).min(1).optional(),multiLayerId:layer.optional(),
+    toleranceMm:z.number().finite().nonnegative().optional(),net:z.string().min(1).optional()};
+  const threshold = z.number().finite().positive().optional();
+  const ids = z.array(z.string()).optional();
+  function paginate(rows,{offset = 0,limit = 20}) {
+    const items = rows.slice(offset,offset+limit);
+    const end = offset+items.length;
+    return {items,offset,limit,next:end < rows.length ? end : null};
+  }
+  function coverageSummary({complete,unknownReasons,opaquePrimitives}) {
+    return {complete,unknownReasons,opaqueCount:opaquePrimitives.length};
+  }
   register('pcb_model_page','按句柄和文档 UUID 分页读取冻结的模型，不会自动刷新。注意原始几何单位 mil。',
-    {handle:z.string().uuid(), documentUuid:z.string().min(1), section:z.enum(sections),
-      offset:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(100).default(20)},
+    {...page,section:z.enum(sections)},args => modelPage(frozen(args),args));
+  register('pcb_model_topology','分析冻结快照的网络连通性与覆盖缺口，按网名和状态分页。',
+    {...analysis,status:z.enum(['empty','single_node','connected','disconnected','unknown']).optional()},
     args => {
-      if (!saved || saved.handle !== args.handle || saved.model.documentUuid !== args.documentUuid)
-        throw Error('STALE_OR_MISMATCHED_MODEL');
-      return modelPage(saved.model,args);
+      const {nets,coverage,...result} = analyzeTopology(frozen(args),args);
+      const rows = nets.filter(n => (args.net === undefined || n.name === args.net) &&
+        (args.status === undefined || n.status === args.status));
+      const {items,...paging} = paginate(rows,args);
+      const opaque = coverage.opaquePrimitives;
+      return {...result,coverage:{...coverageSummary(coverage),opaquePrimitives:opaque.slice(0,50),
+        opaqueTruncated:opaque.length > 50},totalNets:rows.length,...paging,nets:items};
+    });
+  register('pcb_model_rules','对冻结快照执行走线与制造规则检查，分页返回命中项及豁免记录。',
+    {...analysis,maxChamferMm:threshold,staircaseMinSegments:z.number().int().min(2).optional(),
+      staircaseMaxSegmentMm:threshold,detourMinExcessMm:threshold,
+      exceptions:z.object({exemptNets:ids,thermalPadIds:ids,exemptViaIds:ids}).strict().optional(),
+      ruleId:z.enum(['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD']).optional(),
+      category:z.enum(['style','manufacturing']).optional()},
+    args => {
+      const {findings,exempted,topologyCoverage,...result} = evaluateRules(frozen(args),args);
+      const allowed = new Set(result.rulesEvaluated.filter(r =>
+        (args.ruleId === undefined || r.ruleId === args.ruleId) &&
+        (args.category === undefined || r.category === args.category)).map(r => r.ruleId));
+      const matches = f => allowed.has(f.ruleId) && (args.net === undefined || f.net === args.net);
+      const rows = findings.filter(matches), exemptions = exempted.filter(matches);
+      const {items,...paging} = paginate(rows,args);
+      return {...result,topologyCoverage:coverageSummary(topologyCoverage),totalFindings:rows.length,
+        ...paging,findings:items,exempted:exemptions.slice(0,50),exemptedTotal:exemptions.length,
+        exemptedTruncated:exemptions.length > 50};
     });
 }

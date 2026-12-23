@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { z } from 'zod';
 import { registerModelTools } from '../src/model-tools.mjs';
 
 const doc = {documentUuid:'pcb'};
@@ -36,4 +37,85 @@ test('a disconnected CLI never falls back to an unintended session or bridge', a
   assert.deepEqual(await call('eda_cli_status',{}),{connected:false,sessions:[]});
   await assert.rejects(call('pcb_model_capture',{...doc,source:'cli'}),/MISMATCH/);
   await assert.rejects(call('pcb_model_capture',{...doc,source:'bridge',sessionId:'s'}),/MISMATCH/);
+});
+
+test('analysis tools are read-only, idempotent and validate paging and exceptions', () => {
+  const tools = new Map();
+  registerModelTools({registerTool:(name,meta) => tools.set(name,meta)},null,{});
+  const input = {...doc,handle:'00000000-0000-4000-8000-000000000001'};
+  for (const name of ['pcb_model_topology','pcb_model_rules']) {
+    const {annotations,inputSchema} = tools.get(name);
+    assert.deepEqual(annotations,{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false});
+    const schema = z.object(inputSchema);
+    assert.deepEqual(schema.parse(input),{...input,offset:0,limit:20});
+    for (const bad of [{limit:101},{offset:-1},{copperLayerIds:[]},{toleranceMm:Infinity}])
+      assert.equal(schema.safeParse({...input,...bad}).success,false);
+    if (name === 'pcb_model_rules')
+      assert.equal(schema.safeParse({...input,exceptions:{unknown:[]}}).success,false);
+  }
+});
+
+async function analysisFixture(count = 1) {
+  const {raw,call} = setup();
+  const capture = () => call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  const stale = await capture();
+  const base = {net:'A',primitiveLock:false};
+  for (let i = 0; i < count; i++) {
+    raw.board.lines.push({...base,primitiveId:'l'+i,layer:1,lineWidth:10,
+      startX:i*100,startY:0,endX:i*100+40,endY:40});
+    raw.board.pours.push({primitiveId:'q'+i,net:'B'});
+  }
+  raw.board.pads.push({...base,primitiveId:'p',layer:1,x:0,y:0,pad:['CIRCLE',30],rotation:0,padNumber:'1'});
+  raw.board.vias.push({...base,primitiveId:'v',x:0,y:0,diameter:20,holeDiameter:10,viaType:0});
+  const {handle} = await capture();
+  raw.board.lines.length = raw.board.vias.length = raw.board.pours.length = 0;
+  const run = (tool,args) => call('pcb_model_'+tool,{...doc,handle,copperLayerIds:[2,1],...args});
+  for (const tool of ['topology','rules']) {
+    for (const args of [{handle:stale.handle},{documentUuid:'other'}])
+      await assert.rejects(run(tool,args),{message:'STALE_OR_MISMATCHED_MODEL'});
+  }
+  return {topology:args => run('topology',args),rules:args => run('rules',args)};
+}
+
+test('frozen topology filters before paging and reports whole-board coverage', async () => {
+  const {topology} = await analysisFixture();
+  const first = await topology({limit:1});
+  assert.deepEqual([first.totalNets,first.offset,first.limit,first.next],[2,0,1,1]);
+  assert.equal(first.nets[0].name,'A');
+  const last = await topology({offset:first.next,limit:1});
+  assert.equal(last.next,null);
+  assert.equal(last.nets[0].name,'B');
+  assert.deepEqual(first.coverage,{complete:false,unknownReasons:['UNPARSED_POURS'],opaqueCount:1,
+    opaquePrimitives:[{kind:'pour',id:'q0',net:'B',layer:null,reason:'UNPARSED_POURS'}],opaqueTruncated:false});
+  assert.deepEqual((await topology({status:'unknown'})).nets,last.nets);
+  assert.deepEqual((await topology({net:'A'})).nets,first.nets);
+  assert.equal((await topology({net:'A',status:'unknown'})).totalNets,0);
+});
+
+test('frozen rules filter findings and exemptions independently of pagination', async () => {
+  const {rules} = await analysisFixture();
+  const first = await rules({limit:1});
+  assert.deepEqual([first.totalFindings,first.offset,first.limit,first.next],[2,0,1,1]);
+  assert.deepEqual(first.topologyCoverage,{complete:false,unknownReasons:['UNPARSED_POURS'],opaqueCount:1});
+  const last = await rules({offset:first.next,limit:1});
+  assert.equal(last.next,null);
+  assert.equal(last.findings[0].ruleId,'VIA_IN_SMD_PAD');
+  assert.deepEqual((await rules({ruleId:'LONG_DIAGONAL_TRUNK'})).findings,first.findings);
+  assert.deepEqual((await rules({category:'manufacturing'})).findings,last.findings);
+  assert.equal((await rules({net:'B'})).totalFindings,0);
+  const exceptions = {exemptNets:['A'],thermalPadIds:['p']};
+  const filtered = await rules({exceptions,category:'manufacturing',net:'A'});
+  assert.equal(filtered.totalFindings,0);
+  assert.deepEqual(filtered.exempted.map(e => e.reason),['THERMAL_PAD_EXEMPTION']);
+  assert.equal((await rules({exceptions,net:'B'})).exemptedTotal,0);
+  assert.equal((await rules({maxChamferMm:2})).totalFindings,1);
+  assert.deepEqual(await rules({limit:1}),first);
+});
+
+test('opaque and exempted previews are capped at 50 after filtering', async () => {
+  const {topology,rules} = await analysisFixture(51);
+  const c = (await topology()).coverage;
+  assert.deepEqual([c.opaqueCount,c.opaquePrimitives.length,c.opaqueTruncated],[51,50,true]);
+  const r = await rules({exceptions:{exemptNets:['A'],exemptViaIds:['v']},ruleId:'LONG_DIAGONAL_TRUNK'});
+  assert.deepEqual([r.exemptedTotal,r.exempted.length,r.exemptedTruncated],[51,50,true]);
 });

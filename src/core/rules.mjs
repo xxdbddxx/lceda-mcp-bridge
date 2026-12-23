@@ -170,6 +170,9 @@ function location(points) {
 }
 
 export function evaluateRules(model,options = {}) {
+  if (options?.topologyResult !== undefined && (model?.schema !== 'lceda.board/v1' ||
+      !Array.isArray(model.pads) || !Array.isArray(model.lines) || !Array.isArray(model.vias)))
+    throw Error('INVALID_BOARD_MODEL');
   const opts = settings(model,options);
   const {topology,copper,multiLayerId,tol} = opts;
   const unknown = new Map(topology.nets.map(n => [n.name,n.unknownReasons]));

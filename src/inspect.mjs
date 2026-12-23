@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { officialCli } from './adapters/official-cli.mjs';
 import { boardModel, modelPage } from './core/board.mjs';
+import { analyzeTopology } from './core/topology.mjs';
+import { evaluateRules } from './core/rules.mjs';
 
 const cli = officialCli();
 async function inspect([action, ...args]) {
@@ -13,11 +15,15 @@ async function inspect([action, ...args]) {
     if (action === 'snapshot') return raw;
     return action === 'summary' ? modelPage(model) : model;
   }
-  if (action === 'offline' && args.length === 1) {
-    const input = await readFile(args[0],'utf8');
-    return modelPage(boardModel(JSON.parse(input.replace(/^\uFEFF/,''))));
+  if ((action === 'offline' && args.length === 1) || (action === 'analyze' && [1,2].includes(args.length))) {
+    const raw = args.length === 2 ? await cli.snapshot(...args) :
+      JSON.parse((await readFile(args[0],'utf8')).replace(/^\uFEFF/,''));
+    const model = boardModel(raw);
+    if (action === 'offline') return modelPage(model);
+    const topology = analyzeTopology(model);
+    return {board:modelPage(model),topology,rules:evaluateRules(model,{topologyResult:topology})};
   }
-  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | summary|model|snapshot SID UUID | offline SNAPSHOT.json');
+  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | summary|model|snapshot SID UUID | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID');
 }
 
 try {
