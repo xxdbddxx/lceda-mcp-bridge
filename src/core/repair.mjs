@@ -1,4 +1,4 @@
-import { analyzeTopology } from './topology.mjs';
+import { analyzeTopology, pathPointsMil } from './topology.mjs';
 import { evaluateRules } from './rules.mjs';
 
 const dist = ([x,y],[u,v]) => Math.hypot(x-u,y-v);
@@ -113,7 +113,13 @@ function rawPoints(p) {
     if (!Array.isArray(path)) continue;
     if (path[0] === 'R' && path.length >= 5 && path.slice(1,5).every(Number.isFinite)) {
       const [x,y,w,h] = path.slice(1,5).map(mm);
-      return [[x,y],[x+w,y],[x+w,y+h],[x,y+h],[x,y]];
+      return [[x,y],[x+w,y],[x+w,y-h],[x,y-h],[x,y]];
+    }
+    if (path.includes('ARC')) {
+      const points = pathPointsMil(path);
+      if (!points) return [];
+      if (path.at(-1) === 'Z') points.push(points[0]);
+      return points.map(([x,y]) => [mm(x),mm(y)]);
     }
     const nums = path.flatMap(q => Number.isFinite(q) ? [q] :
       Number.isFinite(q?.x) && Number.isFinite(q?.y) ? [q.x,q.y] : []);

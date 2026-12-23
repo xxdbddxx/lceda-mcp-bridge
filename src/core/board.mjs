@@ -34,9 +34,9 @@ export function boardModel(input) {
   const { documentUuid, nets, components, board } = snapshot.parse(input);
   const owners = new Map();
   const ids = new Set();
-  const check = obj => {
-    if (ids.has(obj.primitiveId)) throw Error('DUPLICATE_PRIMITIVE_ID');
-    ids.add(obj.primitiveId);
+  const check = (obj,seen = ids) => {
+    if (seen.has(obj.primitiveId)) throw Error('DUPLICATE_PRIMITIVE_ID');
+    seen.add(obj.primitiveId);
   };
   const parts = components.map(c => {
     check(c);
@@ -69,10 +69,11 @@ export function boardModel(input) {
   });
   const rawMil = {};
   for (const key of ['arcs','polylines','pours','fills','regions']) {
-    board[key].forEach(check);
+    board[key].forEach(obj => check(obj));
     rawMil[key] = board[key].sort((a,b) => a.primitiveId < b.primitiveId ? -1 : 1);
   }
-  board.poured?.forEach(check);
+  const pouredIds = new Set();
+  board.poured?.forEach(obj => check(obj,pouredIds));
   board.poured?.sort((a,b) => a.primitiveId < b.primitiveId ? -1 : 1);
   const declared = new Set(nets.filter(Boolean));
   const observed = new Set([...lines,...vias,...pads,...Object.values(rawMil).flat()]

@@ -234,21 +234,32 @@ test('rebuilt copper connects pads and distinct fill islands stay separate', () 
   assert.equal(result.nets[0].status,'connected');
   assert.deepEqual(result.coverage.unknownReasons,[]);
   assert.equal(result.summary.canClaimFullyConnected,true);
-  const [net] = analyze(plane(solid(['R',0,0,90,100,0]),{...solid(['R',110,0,90,100]),id:'east'})).nets;
+  const [net] = analyze(plane(solid(['R',0,100,90,100,0]),{...solid(['R',110,100,90,100]),id:'east'})).nets;
   assert.equal(net.status,'disconnected');
   assert.deepEqual(net.connectedComponents.map(c => c.nodeIds),[['cu#0','p25'],['cu#east','p175']]);
 });
 
 test('nonzero winding cancels only opposite rings and keeps copper inside a cutout isolated', () => {
   const hole = [150,25,195,25,195,75,150,75];
-  const board = plane(solid(outer,hole),solid(['R',160,35,30,30]));
+  const board = plane(solid(outer,hole),solid(['R',160,65,30,30]));
   assert.equal(analyze(board).nets[0].status,'disconnected');
   assert.equal(analyze(plane(solid(outer,hole))).nets[0].status,'disconnected');
   assert.equal(analyze(plane(solid(outer,[150,25,150,75,195,75,195,25]))).nets[0].status,'connected');
 });
 
+test('two positive semicircles cut a pad clearance out of clockwise copper', () => {
+  const hole = [155,50,'ARC',180,195,50,'ARC',180,155,50];
+  const board = plane(solid(['R',0,100,200,100],hole));
+  const result = analyze(board);
+  assert.deepEqual(result.coverage.unknownReasons,[]);
+  assert.equal(result.nets[0].status,'disconnected');
+  assert.deepEqual(result.nets[0].connectedComponents.map(c => c.nodeIds),[['cu#0','p25'],['p175']]);
+  board.pads[1] = {...pad('p125',125,50),net:'GND'};
+  assert.equal(analyze(board).nets[0].status,'connected');
+});
+
 test('stroked fill boundaries meet other fills, tracks and vias on shared layers', () => {
-  const board = plane({...solid(['R',0,0,90,100]),lineWidth:10},solid(['R',94,0,106,100]));
+  const board = plane({...solid(['R',0,100,90,100]),lineWidth:10},solid(['R',94,100,106,100]));
   board.lines = [{...line('l',50,109,60,109),net:'GND'}];
   board.vias = [{...via('v',-14,50),net:'GND'}];
   assert.equal(analyze(board).nets[0].status,'connected');
@@ -259,7 +270,8 @@ test('stroked fill boundaries meet other fills, tracks and vias on shared layers
 test('missing, disabled or partially unsupported pours contribute no nodes', () => {
   const board = plane(solid(outer)), [part] = board.poured;
   for (const poured of [[],[{...part,layer:3}],[{...part,pourPrimitiveId:'other'}],[{...part,fills:[]}],
-    ...[solid(),solid(['R',0,0,50,50,1]),solid([0,0,'A',5,10,20,30]),solid([0,0,1,1,2]),
+    ...[solid(),solid(['R',0,50,50,50,1]),solid([0,0,'C',5,10,20,30]),
+      solid([0,0,'ARC',360,10,20,30,40]),solid([0,0,'ARC',180,0,0,30,40]),solid([0,0,1,1,2]),
       {...solid(outer),fill:false}].map(f => [{...part,fills:[solid(outer),f]}])]) {
     const [net] = analyze({...board,poured}).nets;
     assert.equal(net.status,'unknown');
@@ -268,7 +280,7 @@ test('missing, disabled or partially unsupported pours contribute no nodes', () 
   }
 });
 
-test('poured primitives are sorted, globally unique and fingerprinted', () => {
+test('poured primitives are sorted, unique within poured and fingerprinted', () => {
   const board = plane(solid(outer));
   board.poured.push({...board.poured[0],primitiveId:'a',layer:2});
   const m = boardModel(fixture(board));
@@ -277,5 +289,7 @@ test('poured primitives are sorted, globally unique and fingerprinted', () => {
   m.pouredMil[0].fills = [];
   assert.notEqual(boardFingerprint(m).value,before);
   board.poured[0].primitiveId = 'q';
+  assert.doesNotThrow(() => boardModel(fixture(board)));
+  board.poured[1].primitiveId = 'q';
   assert.throws(() => boardModel(fixture(board)),/DUPLICATE_PRIMITIVE_ID/);
 });

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { officialCli } from './adapters/official-cli.mjs';
 import { boardModel, modelPage } from './core/board.mjs';

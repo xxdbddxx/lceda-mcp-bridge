@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdir,mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -113,6 +114,110 @@ async function compare(root,mode) {
     scenarios};
 }
 
+async function denseBenchmark() {
+  const model = fixture({});
+  model.documentUuid = 'dense';
+  model.pads = [];
+  model.lines = [];
+  const {pads,lines,vias,rawMil} = model;
+  const mil = n => n/.0254;
+  const rect = (x,y,w,h) => ['R',...[x,y+h,w,h].map(mil)];
+  const pad = (net,x,y,layer = 1) => pads.push({...modelPad,net,x,y,layer,id:'p'+pads.length});
+  const modelPad = {layer:1,componentId:null,rotationDeg:0,shapeRawMil:['CIRCLE',6],holeRawMil:null,locked:false};
+  const via = (net,x,y) => vias.push({net,x,y,id:'v'+vias.length,diameter:.4,drill:.25,
+    viaType:0,blindRule:null,locked:false});
+  function trace(net,points,width = .08) {
+    for (const [i,l] of segments(points).entries()) lines.push({...l,id:net+i,net,width,locked:false});
+    pad(net,...points[0]);
+    pad(net,...points.at(-1));
+  }
+  rawMil.polylines.push({primitiveId:'edge',layer:11,path:rect(0,0,28,20)});
+  const routes = ['D0','D1','D2'];
+  // Opposing vias block vertical starts/ends. Keepouts block horizontal ones.
+  // No single intermediate row or column can satisfy both ends.
+  for (const [i,net] of routes.entries()) {
+    const y = 3+i*6;
+    trace(net,[[2,y-1],[14,y+1]]);
+    via('LEFT'+i,2,y-.4);
+    via('RIGHT'+i,14,y+.4);
+    for (const path of [rect(5,y-1.5,.5,.8),rect(10.5,y+.7,.5,.8)])
+      rawMil.regions.push({primitiveId:'k'+rawMil.regions.length,layer:1,ruleTypes:[1],path});
+  }
+  for (let i = 0; i < 36; i++) pads.push({...modelPad,id:'Q'+i,net:'PIN'+i,x:8,y:.25+i*.5,
+    rotationDeg:90,shapeRawMil:['RECT',mil(.14),mil(.9)]});
+  trace('STAIR',cases[1].points.map(([x,y]) => [17+x,2+y]));
+  trace('BEND',detour.map(([x,y]) => [21+x,2+y]));
+  trace('LOOP',[[17,5],[19,5],[19,7]]);
+  lines.push({...lines.at(-1),id:'closing',start:[19,7],end:[17,5]});
+  pad('SMD',22,5);
+  via('SMD',22,5);
+  via('PAIR',24,6);
+  via('PAIR',24.42,6);
+  trace('VM',[[17,9],[22,9]],.2);
+  pad('SENSE',20,9.38);
+  pad('GND',18,14,2);
+  pad('GND',25,14,2);
+  pad('VOID',21,14,2);
+  rawMil.pours.push({primitiveId:'ground',net:'GND',layer:2});
+  model.pouredMil = [{primitiveId:'cu',pourPrimitiveId:'ground',layer:2,fills:[{fill:true,lineWidth:0,
+    rings:[[16,11,16,18,27,18,27,11].map(mil),[20,13,22,13,22,15,20,15].map(mil)]}]}];
+  model.nets = [...new Set([...pads,...lines,...vias].map(p => p.net))].sort();
+  const ruleOptions = {minClearanceMm:.05,netClearancesMm:{VM:.3},minNetWidthsMm:{VM:1}};
+  const initial = evaluateRules(model,ruleOptions);
+  const initialFindingsByRule = initial.summary.byRule;
+  const allowedNets = [...routes,'STAIR','BEND'];
+  const {proposals,combinedPatch} = planTrackRepairs(model,{allowedNets,ruleOptions,clearanceMm:.05,gridStepMm:.2});
+  // The planner only replaces open chains. This fixture explicitly authorizes removing the closing edge.
+  const plan = createEditPlan(model,{allowedNets:[...allowedNets,'LOOP'],allowedLayers:[1],requireBackup:false,ruleOptions});
+  const patch = {...combinedPatch,deleteLineIds:[...combinedPatch.deleteLineIds,'closing']};
+  let after = model;
+  const result = await executeTrackEdit({plan,patch,apply:true,ruleOptions,readSnapshot:async () => after,
+    applyPatch:async ({deleteLineIds,addLines}) => {
+      after = {...model,lines:lines.filter(l => !deleteLineIds.includes(l.id))
+        .concat(addLines.map((l,i) => ({...l,id:'new'+i,locked:false})))};
+    }});
+  const final = evaluateRules(after,ruleOptions);
+  assert.equal(result.status,'PASS');
+  assert.deepEqual(initialFindingsByRule,{LONG_DIAGONAL_TRUNK:4,SHORT_SEGMENT_STAIRCASE:1,
+    REDUNDANT_DETOUR:1,VIA_IN_SMD_PAD:1,SAME_NET_REDUNDANT_LOOP:1,CLOSE_DRILL_HOLES:1,
+    NET_CLEARANCE_VIOLATION:1,EXCESSIVE_NECKDOWN_LENGTH:1});
+  const repairedStyleViolations = final.summary.byCategory.style;
+  assert.equal(repairedStyleViolations,0);
+  const manufacturing = report => report.findings.filter(f => f.category === 'manufacturing');
+  assert.deepEqual(manufacturing(final),manufacturing(initial));
+  assert.deepEqual(manufacturing(final).find(f => f.ruleId === 'NET_CLEARANCE_VIOLATION').evidence.nets.sort(),
+    ['SENSE','VM']);
+  // Topology groups by net. Relabel the cutout pad on a disposable copy to test physical contact.
+  const topology = analyzeTopology(after);
+  const ground = t => t.nets.find(n => n.name === 'GND');
+  const probe = analyzeTopology({...after,pads:pads.map(p => p.net === 'VOID' ? {...p,net:'GND'} : p)});
+  const gndPourConnected = ground(topology).status === 'connected' && ground(probe).status === 'disconnected';
+  assert.ok(gndPourConnected);
+  const connected = t => t.nets.filter(n => plan.scope.allowedNets.includes(n.name)).every(n => n.status === 'connected');
+  const connectivityPreserved = connected(analyzeTopology(model)) && connected(topology);
+  assert.ok(connectivityPreserved);
+  // A chamfered Z has at most five segments. Check the actual crossing in each QFP gap.
+  const aStarRoutes = routes.filter((net,i) => {
+    const path = after.lines.filter(l => l.net === net);
+    return proposals.some(p => p.net === net && p.candidateIndex === 3) && path.length > 5 &&
+      path.some(({start:[x,y],end:[u,v]}) => y === v && Math.abs(y-3-i*6) < .09 &&
+        Math.min(x,u) < 7.55 && Math.max(x,u) > 8.45);
+  }).length;
+  assert.equal(aStarRoutes,3);
+  // Conservative swept bounds against every rectangular keepout and the board edges.
+  for (const {start:[x,y],end:[u,v],width} of after.lines) {
+    const r = width/2+ruleOptions.minClearanceMm;
+    const left = Math.min(x,u)-r, right = Math.max(x,u)+r, low = Math.min(y,v)-r, high = Math.max(y,v)+r;
+    assert.ok(left > 0 && right < 28 && low > 0 && high < 20);
+    for (const region of rawMil.regions) {
+      const [a,b,w,h] = region.path.slice(1).map(n => n*.0254);
+      assert.ok(right < a || left > a+w || high < b-h || low > b);
+    }
+  }
+  return {initialFindingsByRule,gndPourConnected,aStarRoutes,connectivityPreserved,repairedStyleViolations,
+    remainingManufacturing:final.summary.byCategory.manufacturing};
+}
+
 function synthetic(count) {
   const nets = [], components = [];
   const board = {rawUnits:'mil',copperLayers:2,lines:[],pads:[],vias:[],arcs:[],polylines:[],pours:[],fills:[],regions:[]};
@@ -156,11 +261,11 @@ export async function runBenchmarkMatrix(options = {}) {
   try {
     for (const mode of ['raw-cli','diff-only','pcbilot-guarded']) comparison.push(await compare(root,mode));
   } finally { await rm(root,{recursive:true,force:true}); }
-  return {comparison,scale:scales.map(scale),cliBufferLimitBytes:limit,
+  return {comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
     chunkingPolicy:'Recommend chunking at >= 32 MiB of serialized model JSON. Local CPU and heap measurements exclude CLI transport.'};
 }
 
-export function formatMarkdownReport({comparison,scale,chunkingPolicy}) {
+export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy}) {
   const row = (...cells) => '| '+cells.join(' | ')+' |';
   const ms = n => n.toFixed(3);
   return ['# PCBilot benchmark matrix','',
@@ -176,6 +281,14 @@ export function formatMarkdownReport({comparison,scale,chunkingPolicy}) {
     ...comparison.flatMap(m => m.scenarios.map(s => row(m.mode,s.id,s.status,s.reasons.join(', ') || '-',
       s.writes,s.before.violations+' → '+s.after.violations,ms(s.before.lengthMm)+' → '+ms(s.after.lengthMm),
       s.after.connected,s.drcDelta,s.restored,s.intact))),'',
+    '## Dense Board','',
+    'Synthetic 0.5 mm QFP row. Five planned repairs plus one fixture-specified loop edge deletion.','',
+    row('Rule','Initial findings'),'|---|---:|',
+    ...Object.entries(denseBoard.initialFindingsByRule).map(([id,n]) => row(id,n)),'',
+    row('GND connected / cutout isolated','A* crossings','Connectivity preserved','Style remaining','Manufacturing remaining'),
+    '|---|---:|---|---:|---:|',
+    row(denseBoard.gndPourConnected,denseBoard.aStarRoutes,denseBoard.connectivityPreserved,
+      denseBoard.repairedStyleViolations,denseBoard.remainingManufacturing),'',
     '## Scale','',
     row('Components','Pads','Nets','Lines','Vias','Findings','Proposals','boardModel ms','analyzeTopology ms',
       'evaluateRules ms','planTrackRepairs ms','Total ms','Heap Δ bytes','JSON bytes','Within limit','Chunk'),

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import pkg from '../package.json' with { type: 'json' };
 import { registerModelTools } from './model-tools.mjs';
 import { reviewSession } from './review-session.mjs';
@@ -6,6 +7,25 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { ensureBroker,rpc } from './client.mjs';
 const server=new McpServer({name:'lceda-mcp-bridge',version:pkg.version});
+const args = process.argv.slice(2);
+let mode;
+for (const [i,arg] of args.entries()) {
+  if (arg !== '--mode' && !arg.startsWith('--mode=')) continue;
+  mode = arg === '--mode' ? args[i+1] ?? '' : arg.slice(7);
+  if (!['cli','all'].includes(mode)) break;
+}
+mode ??= process.env.LCEDA_MCP_MODE ?? 'all';
+if (!['cli','all'].includes(mode)) {
+  console.error('INVALID_MCP_MODE: expected cli or all');
+  process.exit(1);
+}
+if (mode === 'cli') {
+  registerModelTools(server, async () => { throw Error('BRIDGE_DISABLED_IN_CLI_MODE'); });
+} else {
+  registerAll();
+}
+
+function registerAll() {
 const doc={documentUuid:z.string().min(1).describe('先读取当前 PCB UUID，所有 PCB 请求绑定此 UUID')};
 const mm=z.number().finite().min(-10000).max(10000);
 const apply={...doc,apply:z.boolean().default(false).describe('false 返回预览；true 才写入。仅在用户已授权该修改时使用。')};
@@ -68,5 +88,6 @@ registerModelTools(server, async (method, args) => {
   await ensureBroker();
   return (await rpc('/rpc', { method, args })).result;
 });
+}
 
 await server.connect(new StdioServerTransport());

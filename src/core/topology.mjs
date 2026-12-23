@@ -86,21 +86,54 @@ function shapesTouch(a,b,tol) {
   return false;
 }
 
+function appendArc(points,deg,x1,y1) {
+  if (!points.length || ![deg,x1,y1].every(Number.isFinite) || !deg || Math.abs(deg) >= 360) return false;
+  const [x0,y0] = points.at(-1);
+  const dx = x1-x0, dy = y1-y0;
+  if (!(Math.hypot(dx,dy) > 0)) return false;
+  const theta = deg*Math.PI/180, half = theta/2;
+  const cot = Math.abs(deg) === 180 ? 0 : Math.cos(half)/Math.sin(half);
+  const cx = (x0+x1)/2-dy*cot/2, cy = (y0+y1)/2+dx*cot/2;
+  const r = Math.hypot(x0-cx,y0-cy), a0 = Math.atan2(y0-cy,x0-cx);
+  if (!Number.isFinite(r)) return false;
+  const steps = Math.max(2,Math.ceil(Math.abs(deg)/15));
+  for (let k = 1; k < steps; k++) {
+    const a = a0+theta*k/steps;
+    const x = cx+r*Math.cos(a), y = cy+r*Math.sin(a);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    points.push([x,y]);
+  }
+  points.push([x1,y1]);
+  return true;
+}
+
+export function pathPointsMil(source) {
+  const points = [];
+  const end = source.length-(source.at(-1) === 'Z' ? 1 : 0);
+  for (let i = source[0] === 'M' ? 1 : 0; i < end;) {
+    if (source[i] === 'ARC') {
+      if (!appendArc(points,source[i+1],source[i+2],source[i+3])) return null;
+      i += 4;
+      continue;
+    }
+    if (source[i] === 'L') i++;
+    const x = source[i++], y = source[i++];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    points.push([x,y]);
+  }
+  return points;
+}
+
 function parseRing(source) {
   if (!Array.isArray(source)) return null;
-  const points = [];
+  let points;
   if (source[0] === 'R') {
     const [,x,y,w,h,...extra] = source;
-    if (![x,y,w,h,x+w,y+h].every(Number.isFinite) || !w || !h || extra.some(v => v !== 0)) return null;
-    points.push([x,y],[x+w,y],[x+w,y+h],[x,y+h]);
+    if (![x,y,w,h,x+w,y-h].every(Number.isFinite) || !w || !h || extra.some(v => v !== 0)) return null;
+    points = [[x,y],[x+w,y],[x+w,y-h],[x,y-h]];
   } else {
-    const end = source.length-(source.at(-1) === 'Z' ? 1 : 0);
-    for (let i = source[0] === 'M' ? 1 : 0; i < end;) {
-      if (source[i] === 'L') i++;
-      const x = source[i++], y = source[i++];
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-      points.push([x,y]);
-    }
+    points = pathPointsMil(source);
+    if (!points) return null;
     const axis = points.find(([x,y]) => x !== points[0][0] || y !== points[0][1]);
     if (!axis || !points.some(p => cross(sub(axis,points[0]),sub(p,points[0])) !== 0)) return null;
   }

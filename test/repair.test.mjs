@@ -95,7 +95,7 @@ test('deterministic selection, overlapping diagnoses, exceptions and validation'
 });
 
 const mil = mm => mm/0.0254;
-const rect = (x,y,w,h) => ['R',...[x,y,w,h].map(mil)];
+const rect = (x,y,w,h) => ['R',...[x,y+h,w,h].map(mil)];
 
 test('0.5 mm pitch rotated pads leave a precise narrow channel', () => {
   for (const shape of ['RECT','OVAL','ELLIPSE']) {
@@ -159,6 +159,7 @@ test('bounded A* crosses staggered gates with off-grid endpoints and no simple Z
 
 test('outline, keepout, solid fill, thick polyline and arc block the first route', () => {
   for (const [kind,data] of [
+    ['polylines',{path:[70,20,'ARC',-180,30,20]}],
     ['polylines',{layer:11,path:['M',40,-10,'L',40,10]}],
     ['regions',{ruleTypes:[5],polygon:{polygon:rect(1,-0.1,0.2,0.2)}}],
     ['fills',{complexPolygon:{polygon:rect(1,-0.1,0.2,0.2)}}],

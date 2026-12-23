@@ -153,13 +153,21 @@ async function invokeActive(eda, args) {
     pours: 'Pour', fills: 'Fill', regions: 'Region',
   })) board[key] = await eda['pcb_Primitive' + name].getAll();
   if (typeof eda.pcb_PrimitivePoured?.getAll === 'function') {
+    // Strict complex paths use 10 mil canvas units. Sweep and rotation are degrees.
+    function ringMil(ring) {
+      if (!Array.isArray(ring)) return ring;
+      const [kind,x,y,w,h,rot,round] = ring;
+      if (kind === 'R') return ['R',x*10,y*10,w*10,h*10,rot ?? 0,(round ?? 0)*10];
+      if (kind === 'CIRCLE') return ['CIRCLE',x*10,y*10,w*10];
+      return ring.map((v,i) => typeof v === 'number' && ring[i-1] !== 'ARC' && ring[i-1] !== 'CARC' ? v*10 : v);
+    }
     board.poured = (await eda.pcb_PrimitivePoured.getAll()).map(p => ({
       primitiveId:p.primitiveId ?? p.getState_PrimitiveId(),
       pourPrimitiveId:p.pourPrimitiveId ?? p.getState_PourPrimitiveId(),
       layer:p.layer ?? p.getState_Layer(),
       fills:(p.pourFills ?? p.getState_PourFills?.() ?? []).map(f => ({
-        id:String(f.id ?? ''),fill:Boolean(f.fill),lineWidth:Number(f.lineWidth ?? 0),
-        rings:f.path?.getSourceStrictComplex?.() ?? (Array.isArray(f.rings) ? f.rings : []),
+        id:String(f.id ?? ''),fill:Boolean(f.fill),lineWidth:Number(f.lineWidth ?? 0)*10,
+        rings:f.path?.getSourceStrictComplex?.()?.map(ringMil) ?? (Array.isArray(f.rings) ? f.rings : []),
       })),
     }));
   }

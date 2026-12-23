@@ -52,7 +52,13 @@ test('public matrix distinguishes preflight, recovery and baseline edits without
     for (const ms of [s.boardModelMs,s.analyzeTopologyMs,s.evaluateRulesMs,s.planTrackRepairsMs,s.totalMs])
       assert.ok(Number.isFinite(ms) && ms >= 0);
   }
+  assert.deepEqual(report.denseBoard,{
+    initialFindingsByRule:{LONG_DIAGONAL_TRUNK:4,SHORT_SEGMENT_STAIRCASE:1,REDUNDANT_DETOUR:1,
+      VIA_IN_SMD_PAD:1,SAME_NET_REDUNDANT_LOOP:1,CLOSE_DRILL_HOLES:1,NET_CLEARANCE_VIOLATION:1,
+      EXCESSIVE_NECKDOWN_LENGTH:1},
+    gndPourConnected:true,aStarRoutes:3,connectivityPreserved:true,repairedStyleViolations:0,remainingManufacturing:4
+  });
   const md = formatMarkdownReport(report);
-  for (const value of ['## Comparison','## Scenarios','## Scale','| pcbilot-guarded | 100% | 100% | 100% | 100% |',
+  for (const value of ['## Dense Board','## Comparison','## Scenarios','## Scale','| pcbilot-guarded | 100% | 100% | 100% | 100% |',
     '| raw-cli |','rollback-drc-regression | ROLLBACK_REQUIRED','| 100 | 200 |','| 300 | 600 |']) assert.ok(md.includes(value));
 });

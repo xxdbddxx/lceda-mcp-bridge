@@ -1,3 +1,4 @@
+import {spawnSync} from 'node:child_process';
 import pkg from '../package.json' with { type: 'json' };
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -103,4 +104,32 @@ test('HTTP/WS 鉴权、串行限制和实际协议往返',async t=>{
 test('真实 MCP stdio 初始化和工具 schema',async()=>{
  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'src/mcp.mjs')],stderr:'pipe'});
  const client=new Client({name:'bridge-test',version:'1.0'});try{await client.connect(transport);const {tools}=await client.listTools();assert.equal(tools.length,38);for(const name of ['pcb_review_capture','pcb_review_compare','eda_cli_status','eda_cli_document','pcb_model_capture','pcb_model_page','pcb_model_topology','pcb_model_rules','pcb_edit_plan_create','pcb_edit_plan_verify','pcb_repair_plan'])assert.equal(tools.find(t=>t.name===name).annotations.readOnlyHint,true);assert.equal(tools.find(t=>t.name==='pcb_track_edit_apply').annotations.readOnlyHint,false);assert.ok(tools.some(t=>t.name==='pcb_move_component'));assert.ok(tools.some(t=>t.name==='pcb_add_region'));const result=await client.callTool({name:'pcb_add_via',arguments:{documentUuid:'x',net:'GND',xMm:0,yMm:0,holeMm:-1,diameterMm:0.6,apply:true}});assert.equal(result.isError,true);}finally{await client.close();}
+});
+
+test('CLI stdio isolates the model tools and refuses bridge capture',async () => {
+  const script = path.join(root,'src/mcp.mjs');
+  for (const [args,mode] of [[['--mode','cli'],'all'],[['--mode=cli'],'all'],[[],'cli']]) {
+    const transport = new StdioClientTransport({command:process.execPath,args:[script,...args],
+      env:{LCEDA_MCP_MODE:mode},stderr:'pipe'});
+    const client = new Client({name:'cli-test',version:'1'});
+    try {
+      await client.connect(transport);
+      const {tools} = await client.listTools();
+      assert.deepEqual(tools.map(t => t.name).sort(),['eda_cli_status','eda_cli_document','pcb_model_capture',
+        'pcb_model_page','pcb_model_topology','pcb_model_rules','pcb_edit_plan_create','pcb_edit_plan_verify',
+        'pcb_repair_plan','pcb_track_edit_apply'].sort());
+      const result = await client.callTool({name:'pcb_model_capture',arguments:{source:'bridge',documentUuid:'x'}});
+      assert.equal(result.isError,true);
+      assert.equal(result.content[0].text,'BRIDGE_DISABLED_IN_CLI_MODE');
+    } finally { await client.close(); }
+  }
+});
+
+test('invalid MCP mode fails before stdio startup',() => {
+  for (const args of [['--mode','foo'],['--mode'],['--mode='],[]]) {
+    const r = spawnSync(process.execPath,[path.join(root,'src/mcp.mjs'),...args],
+      {encoding:'utf8',env:{...process.env,LCEDA_MCP_MODE:args.length ? 'all' : 'bad'}});
+    assert.equal(r.status,1);
+    assert.match(r.stderr,/INVALID_MCP_MODE/);
+  }
 });

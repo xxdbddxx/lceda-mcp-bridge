@@ -1,6 +1,6 @@
-# 只读采集与 PCB 模型 v1
+# PCB 模型与受控改线 0.8.0
 
-适用于 Node.js 24.14 或更新的 24.x。新工具只读取编辑器中的当前 PCB，不新建、打开、切换、保存或关闭工程。已有扩展写入工具的权限机制不变。
+使用 Node.js 24.14。`node src/mcp.mjs --mode cli` 只注册 10 个核心工具，`source: "bridge"` 返回 `BRIDGE_DISABLED_IN_CLI_MODE`。默认 `all` 注册 38 个工具。`--mode` 优先于 `LCEDA_MCP_MODE`。
 
 ## 快速验证
 
@@ -41,7 +41,7 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 3. 向 pcb_model_page 传 {"handle":"CAPTURE_HANDLE","documentUuid":"PCB_UUID","section":"pads","limit":20,"offset":0}。按 next 继续读取直到 null。limit 范围 1 至 100。
 4. 每个 MCP 进程仅保留最近一次成功采集。请串行采集。再次成功采集后旧句柄失效，重启会清空。读取页只返回当时的数据。不要将模型句柄传给 pcb_review_compare。
 
-第二阶段的四个工具只读 PCB。按以下顺序使用，前两步都传入采集所得的 `handle` 和 `documentUuid`。
+按以下顺序使用，前两步都传入采集所得的 `handle` 和 `documentUuid`。
 
 1. `pcb_model_topology` 分页查看各网络的连通状态和覆盖缺口。
 2. `pcb_model_rules` 分页查看规则命中与豁免。检查 `coverage.complete`，若为 false，按 `unknownReasons` 核对未覆盖项。零命中不能排除这些问题。
@@ -71,31 +71,54 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 | nets、undeclaredNets | 声明及观察到的非空网名并集，后者列出仅在图元中发现的名字 |
 | rawMil | arcs、polylines、pours、fills、regions 的原生记录。页接口直接按这五个名称查询 |
 
-长度默认 mm，旋转单位为度，保留原坐标轴。1 mil = 0.0254 mm。shapeRawMil、holeRawMil 和 rawMil 中的几何沿用原生 mil，分页时以 sectionUnits 为准。模型保留 ID 并排序，重复 ID、悬空焊盘引用、缺失集合及不支持的输入会报错。采集是多次查询，不能检测同一文档内所有并发修改。记录没有物理叠层、完整异形焊盘、封装障碍、重建铜皮等全部信息，不能据此直接判断连通、阻抗、载流或可制造性。
+长度默认 mm，旋转单位为度，保留原坐标轴。1 mil = 0.0254 mm。shapeRawMil、holeRawMil 和 rawMil 中的几何沿用原生 mil，分页时以 sectionUnits 为准。模型保留 ID 并排序，重复 ID、悬空焊盘引用、缺失集合及不支持的输入会报错。采集是多次查询，不能检测同一文档内所有并发修改。记录没有物理叠层、完整异形焊盘、封装障碍等全部信息，不能据此直接判断连通、阻抗、载流或可制造性。
 
 ## 兼容性与诊断
 
 - 官方文档给出的最低 CLI 版本为 4.1.70。本次实测桌面版 4.1.128，使用其 open、session list、invoke 接口。其他版本先以本机 --help 和 doc api 为准。
 - CLI_NOT_FOUND 检查可执行文件。CLI_NOT_READY 检查桌面服务和版本。SESSION_NOT_ALIVE 或 STALE_OR_MISMATCHED_MODEL 时重新查询会话及文档。CLI_FAILURE 先查看客户端状态，避免盲目重试。
-- 不接受来自 MCP 的任意代码、脚本路径或启动参数。内置只读脚本与参数分开传递。invoke 预算 30 秒，子进程上限 35 秒、单路输出上限 32 MiB。超时不保证编辑器内代码立即停止。
+- 不接受来自 MCP 的任意代码、脚本路径或启动参数。内置脚本与参数分开传递。invoke 预算 30 秒，子进程上限 35 秒、单路输出上限 32 MiB。超时不保证编辑器内代码立即停止。
 - 扩展使用旧版 RPC，器件按 20 个一页采集。原生 CLI 与扩展在不同客户端版本上的可用性需分别验证。
 
 参考 [官方 CLI](https://github.com/easyeda/easyeda-client-cli)、[文件夹工程说明](https://github.com/easyeda/easyeda-eprj3-format)。
 
-## 第三阶段补充
+## 物理拓扑与规则
 
-### 受控局部改线
+拓扑按网名、铜层与几何接触划分连通分量。直线按实际线宽形成胶囊。仅有铺铜轮廓时不能推断连通。模型用 `pouredMil[].pourPrimitiveId` 关联原铺铜，按 `nonzero` 绕数处理实心填充环。反向内环可挖空，同向重叠保留铜，分离的填充岛单独参与接触计算。缺失重建数据或遇到不支持的曲线等情况时报告 `UNPARSED_POURS`。同网拓扑不能排除异网短路。
 
-当前 MCP 共注册 38 个工具。开篇的只读说明适用于采集工具。改线分两步进行。
+`pcb_model_rules` 可按 `ruleId` 或 `category` 筛选。以下为 v2 检查集，结果 schema 仍为 `lceda.rules/v1`。长度单位为 mm，默认值仅供筛查。
 
-- `pcb_repair_plan` 只读生成长斜线、短段阶梯和冗余绕行的修复建议及合并补丁。
-- `pcb_track_edit_apply` 默认 `apply: false`，预览删增数量、影响范围和长度变化。显式设置 `apply: true` 后，执行器检查授权网络、铜层、锁定线段和基线指纹，通过后才写入并回读复验。`ROLLBACK_REQUIRED` 表示需要恢复，评测脚本会另行调用恢复函数并核对目录摘要。
+| 规则 | 判据与参数 |
+|---|---|
+| LONG_DIAGONAL_TRUNK | 斜向段超过 `maxChamferMm=0.4` |
+| SHORT_SEGMENT_STAIRCASE | 连续短段形成阶梯，`staircaseMinSegments=3`、`staircaseMaxSegmentMm=0.4` |
+| REDUNDANT_DETOUR | 绕行超长阈值 `detourMinExcessMm=0.2` |
+| SAME_NET_REDUNDANT_LOOP | 同网线段图中的环路，需复核并联用途 |
+| VIA_IN_SMD_PAD | 检查过孔与表贴焊盘的关系，结合证据和豁免复核 |
+| CLOSE_DRILL_HOLES | 孔边距 `minDrillClearanceMm=0.25`，同网 `sameNetMinDrillClearanceMm=0.2` |
+| NET_CLEARANCE_VIOLATION | `minClearanceMm=0.15`，按 `netClearancesMm` 提高指定网要求，取两侧较严值 |
+| EXCESSIVE_NECKDOWN_LENGTH | `maxNeckdownLengthMm=1.5`，默认以最宽线和 `neckdownRatio=1.8` 判断；`minNetWidthsMm` 可按网指定宽度或含 `minWidthMm`、可选 `maxNeckdownMm` 的对象 |
 
-### 离线解析
+## 受控局部改线
+
+1. `pcb_repair_plan` 对长斜线、阶梯与绕行生成 `combinedPatch`。默认净距 0.2、切角 0.3。简单候选受阻时尝试单调 Z 和受界正交 A*，再检查 45° 切角。检查跳过原因、禁布区及覆铜重建需求。规则查询参数不会自动传递给后续工具。
+2. 将补丁作为 `patch`，连同 `planHandle` 和 `documentUuid` 传给 `pcb_track_edit_apply`。默认 `apply=false` 仅预览。写入须指定 `apply=true` 与 `sessionId`。执行器校验网络、层、锁定状态和基线指纹。需要原生 DRC 时先建立 DRC 基线，执行时指定 `runNativeDrc=true`。
+3. 支持时用原生 `CommandGroup` 分组。先修改并回读，只有 `save=true` 且验证为 `PASS` 或 `NO_OP` 才调用保存。默认不保存。
+4. 复验判为 `ROLLBACK_REQUIRED` 时，默认 `autoRollback=true`，在同一会话尝试撤销最后一组命令。缺少原生撤销接口时尝试逆补丁。重新采集后文档和指纹均匹配才报告 `ROLLED_BACK`。撤销或回读校验失败报告 `DISK_RESTORE_REQUIRED`，停止编辑并按上文核验和恢复备份。关闭自动撤销时保留 `ROLLBACK_REQUIRED`。调用异常或超时须另行核查现场。
+
+## 多文件离线解析
+
+```sh
+node src/inspect.mjs eprj3-list PROJECT_DIR
+node src/inspect.mjs eprj3 PROJECT_DIR PCB_UUID
+node src/inspect.mjs eprj3 sample/project.eprj3 PCB_UUID
+```
+
+两种命令都接受目录或文件夹工程的 `.eprj3` 清单路径。加载器合并 PCB、封装等多份日志。`eprj3-list` 列出清单声明与实际 PCB 文档，多板时用文档 UUID 选择目标。`eprj3` 输出工程信息、模型摘要、拓扑和规则。单板可省略 UUID。
 
 运行 `node src/inspect.mjs epcb2 <FILE.epcb2>`。解析器 `src/core/eprj3-parser.mjs` 按文档 UUID 隔离记录，优先保留较大 ticket，同票按 client 排序归并，处理记录删除与文档删除。对器件明确引用的 FOOTPRINT，将封装焊盘实例化到板上坐标。
 
-### 公开量化评测
+## 公开量化评测
 
 ~~~sh
 node src/benchmark-matrix.mjs
@@ -103,5 +126,7 @@ node src/benchmark-matrix.mjs --markdown
 ~~~
 
 两条命令分别输出 JSON 和 Markdown。七个合成场景共用本地文件模拟器，无需启动 EDA。`raw-cli` 和 `diff-only` 使用预编写补丁，后者另做事后线段 ID 差异比对。`pcbilot-guarded` 自动规划合法修复。三种模式均修好 3/3，受控模式另拦截 2/2、恢复 2/2，四项失败场景最终摘要均与初始一致。断网通过丢失线段模拟，DRC 增量 +2 由回调注入。报告中的 `after` 取自恢复前。
+
+`denseBoard` 使用双层合成板，三个受阻网络经 A* 穿过 0.5 mm 间距旋转焊盘阵列。另修复阶梯与绕行，三角环路由夹具指定删除闭合边。初始 4 条长斜线含闭合边，其余七条规则各命中一次。修复后风格项为零，保留四项制造问题。将洞内焊盘在副本中改标为 GND，验证其仍与实心铜隔离。
 
 规模测试每器件两焊盘、一网三段线，每两网一孔，每百网一处长斜线。100、300、1000 器件的模型 JSON 实测分别为 88,787、270,449、909,249 字节。模型达到 32 MiB 时建议分块，此估算不含 CLI 封装。计时从建模到修复规划，规则评估复用拓扑结果，规划器包含自身复核。耗时与堆用量差值随运行环境和垃圾回收变化，未测峰值内存或在线采集延迟。

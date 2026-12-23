@@ -97,13 +97,17 @@ test('the fixed editor reader uses separate arguments and catches active-tab cha
   });
   assert.equal((await cli.snapshot('s','d')).board.rawUnits, 'mil');
   assert.equal('poured' in (await cli.snapshot('s','d')).board,false);
-  const rings = [['R',0,0,100,100],[10,10,10,20,20,20]];
+  const rings = [['R',1,2,3,4,45,1],['CIRCLE',2,3,4],
+    ['M',1,2,'ARC',180,3,4,'CARC',-90,5,6,'L',7,8,'Z']];
   eda.pcb_PrimitivePoured = {getAll:async () => [{
     getState_PrimitiveId:() => 'cu',getState_PourPrimitiveId:() => 'q',getState_Layer:() => 1,
     getState_PourFills:() => [{id:7,fill:true,lineWidth:2,path:{getSourceStrictComplex:() => rings}}],
   },{primitiveId:'b',pourPrimitiveId:'q',layer:2,pourFills:[{fill:false,rings}]}]};
   assert.deepEqual((await cli.snapshot('s','d')).board.poured,[
-    {primitiveId:'cu',pourPrimitiveId:'q',layer:1,fills:[{id:'7',fill:true,lineWidth:2,rings}]},
+    {primitiveId:'cu',pourPrimitiveId:'q',layer:1,fills:[{id:'7',fill:true,lineWidth:20,rings:[
+      ['R',10,20,30,40,45,10],['CIRCLE',20,30,40],
+      ['M',10,20,'ARC',180,30,40,'CARC',-90,50,60,'L',70,80,'Z'],
+    ]}]},
     {primitiveId:'b',pourPrimitiveId:'q',layer:2,fills:[{id:'',fill:false,lineWidth:0,rings}]},
   ]);
   const layers = [null,{id:16,type:'SIGNAL',layerStatus:0},{id:3,type:'SILKSCREEN'},
