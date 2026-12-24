@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir,mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir,mkdtemp,readFile,realpath,rm,writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute,join,relative,sep } from 'node:path';
+import { officialCli } from './adapters/official-cli.mjs';
 import { createBackupCopy,hashDirectory,restoreBackupCopy } from './core/backup.mjs';
 import { boardModel } from './core/board.mjs';
 import { createEditPlan } from './core/edit-guard.mjs';
@@ -254,22 +258,173 @@ function scale(count) {
     heapDeltaBytes,serializedModelBytes,withinCliBufferLimit,recommendChunking:!withinCliBufferLimit};
 }
 
+const sample = join(import.meta.dirname,'../work/phase1/official');
+const pcb = '31fcc6617aca97ff';
+const projectFile = 'eprj3-example.eprj3';
+const pinned = {
+  [projectFile]:'FFA09628574487BF78E8DF9B7921747DAC331D4D0C183CD1F919B68767D5D3CF',
+  'pcb/PCB1.epcb2':'1677EE414708664F24042834C198720596552DB914DB84EB6EDE23CC14B973B2',
+};
+
+async function command(...args) {
+  const {stdout} = await promisify(execFile)(process.env.LCEDA_CLI || 'lceda-pro',args,
+    {windowsHide:true,timeout:35000,maxBuffer:limit});
+  const response = JSON.parse(stdout);
+  assert.equal(response.ok,true,response.error?.code);
+  return response.value;
+}
+
+async function activate(sid) {
+  const invoke = code => command('invoke','--session',sid,'--timeout','30000','--code',code);
+  for (let i = 0; i < 15; i++) {
+    if (await invoke(`return (await eda.dmt_Pcb.getAllPcbsInfo())?.some(p=>p.uuid==="${pcb}") ?? false`) === true) {
+      const active = await invoke(`const tab=await eda.dmt_EditorControl.openDocument("${pcb}");
+        if (!tab) throw Error("NO_TAB");
+        await eda.dmt_EditorControl.waitForDocumentReady(tab,10000);
+        return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).uuid`);
+      assert.equal(active,pcb);
+      return;
+    }
+    await delay(600);
+  }
+  throw Error('SAMPLE_PCB_NOT_READY');
+}
+
+async function liveScenarios(cli,sid,root,projectDir) {
+  const readSnapshot = async () => boardModel(await cli.snapshot(sid,pcb));
+  const readDrc = () => cli.drc(sid,pcb);
+  const applyPatch = patch => cli.applyTrackPatch(sid,pcb,patch);
+  const start = performance.now();
+  const raw = await cli.snapshot(sid,pcb);
+  const snapshotMs = performance.now()-start;
+  const model = boardModel(raw);
+  const topology = analyzeTopology(model);
+  const rules = evaluateRules(model,{topologyResult:topology});
+  const drcStart = performance.now();
+  const {total:drcTotal} = await readDrc();
+  const drcMs = performance.now()-drcStart;
+  const {complete:coverageComplete,unknownReasons} = topology.coverage;
+  const pouredCount = model.pouredMil?.length ?? 0;
+  assert.equal(coverageComplete,true);
+  assert.deepEqual(unknownReasons,[]);
+  assert.ok(pouredCount > 0);
+  const thermalSpokeCount = model.pouredMil.flatMap(p => p.fills).filter(f => f.fill === false && f.lineWidth > 0).length;
+  assert.ok(thermalSpokeCount > 0);
+  const baseline = {coverageComplete,unknownReasons,pouredCount,thermalSpokeCount,findings:rules.findings.length,
+    drcTotal,snapshotMs,drcMs,totalMs:performance.now()-start};
+
+  const targetNet = model.nets.find(n => n.trim() && n !== 'GND' && !model.undeclaredNets.includes(n));
+  assert.ok(targetNet);
+  const scope = {allowedNets:[targetNet],allowedLayers:[1]};
+  const tracks = points => segments(points).map(l => ({...l,net:targetNet,width:.254}));
+  const execute = (plan,patch,beforeDrc) => executeTrackEdit({plan,patch,beforeDrc,readSnapshot,readDrc,applyPatch,
+    apply:true,save:true,rebuildPours:true,runNativeDrc:true,autoRollback:true,
+    saveDocument:() => cli.saveDocument(sid,pcb),rollbackPatch:result => cli.undoTrackPatch(sid,pcb,result)});
+
+  const repairStart = performance.now();
+  // Keep both dangling endpoints unchanged when the planner straightens the U.
+  const u = [[460,480],[460,540],[540,540],[540,480]].map(point => point.map(v => v*.0254));
+  await applyPatch({...scope,addLines:tracks(u),rebuildPours:true,save:true});
+  const backup = await createBackupCopy(projectDir,join(root,'backup'));
+  const beforeModel = await readSnapshot(), beforeDrc = await readDrc();
+  const repairs = planTrackRepairs(beforeModel,{allowedNets:scope.allowedNets});
+  const plan = createEditPlan(beforeModel,{...scope,...backup});
+  const fixed = await execute(plan,repairs.combinedPatch,beforeDrc);
+  assert.equal(fixed.status,'PASS');
+  assert.equal(fixed.saved,true);
+  const {rebuiltPourLayers} = fixed.patchResult;
+  assert.ok(rebuiltPourLayers.includes(1));
+  assert.ok(fixed.outcome.deltas.drc.delta <= 0);
+  const after = await readSnapshot(), afterTopology = analyzeTopology(after);
+  const styleViolations = evaluateRules(after,{topologyResult:afterTopology}).findings
+    .filter(f => f.net === targetNet && f.category === 'style').length;
+  assert.equal(styleViolations,0);
+  assert.equal(afterTopology.coverage.complete,true);
+  const repairAndRebuild = {targetNet,status:fixed.status,saved:fixed.saved,rebuiltPourLayers,
+    drcDelta:fixed.outcome.deltas.drc.delta,styleViolations,coverageComplete:afterTopology.coverage.complete,
+    totalMs:performance.now()-repairStart};
+
+  const rollbackStart = performance.now();
+  const savedModel = await readSnapshot(), savedDrc = await readDrc();
+  const {manifestSha256:beforeDisk} = await hashDirectory(projectDir);
+  assert.match(beforeDisk,/^[a-f0-9]{64}$/i);
+  const savedBackup = await createBackupCopy(projectDir,join(root,'saved-backup'));
+  assert.equal(savedBackup.backupSha256,beforeDisk);
+  const outside = tracks([[139.7,127],[142.24,127],[142.24,129.54]]);
+  const result = await execute(createEditPlan(savedModel,{...scope,...savedBackup}),{addLines:outside},savedDrc);
+  const diskUntouched = (await hashDirectory(projectDir)).manifestSha256 === beforeDisk;
+  const {status,rolledBack,rollbackVerified,saved} = result;
+  assert.equal(status,'ROLLED_BACK');
+  assert.equal(rolledBack,true);
+  assert.equal(rollbackVerified,true);
+  assert.equal(saved,false);
+  assert.ok(result.outcome.deltas.drc.delta > 0);
+  assert.equal(diskUntouched,true);
+  const drcRollback = {status,rolledBack,rollbackVerified,saved,diskUntouched,
+    drcDelta:result.outcome.deltas.drc.delta,totalMs:performance.now()-rollbackStart};
+  return {baseline,repairAndRebuild,drcRollback};
+}
+
+async function liveTempRoot(options) {
+  const parent = await realpath(options.tempRoot ?? tmpdir());
+  const rel = relative(await realpath(sample),parent);
+  assert.ok(rel === '..' || rel.startsWith('..'+sep) || isAbsolute(rel),'UNSAFE_TEMP_ROOT');
+  return parent;
+}
+
+export async function runLiveBenchmark(options = {}) {
+  const source = await hashDirectory(sample);
+  for (const [path,hash] of Object.entries(pinned))
+    assert.equal(source.files.find(f => f.path === path)?.sha256.toUpperCase(),hash,path);
+  const root = await mkdtemp(join(await liveTempRoot(options),'pcbilot-live-'));
+  let sid;
+  try {
+    const projectDir = join(root,'project'), file = join(projectDir,projectFile);
+    const clone = await createBackupCopy(sample,projectDir);
+    assert.equal(clone.backupSha256,source.manifestSha256);
+    const cli = officialCli();
+    const existing = await command('session','list');
+    const opened = await command('open','--headless','--path',file);
+    assert.match(opened.sessionId,/^[a-zA-Z0-9_-]{1,128}$/);
+    assert.equal(opened.headless,true);
+    assert.notEqual(opened.origin,'user');
+    assert.ok(!existing.some(s => s.sessionId === opened.sessionId));
+    assert.equal(relative(file,opened.path),'');
+    sid = opened.sessionId;
+    const current = (await cli.sessions()).find(s => s.sessionId === sid);
+    if (current && (!current.headless || current.origin === 'user')) {
+      sid = undefined;
+      throw Error('UNSAFE_SESSION');
+    }
+    assert.ok(current,'SESSION_NOT_ALIVE');
+    await activate(sid);
+    return await liveScenarios(cli,sid,root,projectDir);
+  } finally {
+    try {
+      if (sid) await command('session','close','--session',sid);
+    } finally { await rm(root,{recursive:true,force:true,maxRetries:5}); }
+  }
+}
+
 export async function runBenchmarkMatrix(options = {}) {
   const scales = [...new Set(options.scales ?? [100,300,1000])].sort((a,b) => a-b);
   if (scales.some(n => !Number.isSafeInteger(n) || n < 1)) throw Error('INVALID_SCALE');
-  const root = await mkdtemp(join(options.tempRoot ?? tmpdir(),'pcbilot-matrix-'));
+  const parent = options.live === true ? await liveTempRoot(options) : options.tempRoot ?? tmpdir();
+  const root = await mkdtemp(join(parent,'pcbilot-matrix-'));
   const comparison = [];
   try {
     for (const mode of ['raw-cli','diff-only','pcbilot-guarded']) comparison.push(await compare(root,mode));
   } finally { await rm(root,{recursive:true,force:true}); }
-  return {comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
+  const report = {comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
     chunkingPolicy:'Recommend chunking at >= 32 MiB of serialized model JSON. Local CPU and heap measurements exclude CLI transport.'};
+  if (options.live === true) report.live = await runLiveBenchmark(options);
+  return report;
 }
 
-export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy}) {
+export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy,live}) {
   const row = (...cells) => '| '+cells.join(' | ')+' |';
   const ms = n => n.toFixed(3);
-  return ['# PCBilot benchmark matrix','',
+  const lines = ['# PCBilot benchmark matrix','',
     'Synthetic local edits with simulated DRC. Baselines receive manual patches. After values precede recovery.','',
     '## Comparison','',
     row('Mode','Valid fixes (3)','Blocked (2)','Rolled back (2)','Integrity (4)'),
@@ -296,10 +451,22 @@ export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy
     '|'+ '---:|'.repeat(16),
     ...scale.map(s => row(s.components,s.pads,s.nets,s.lines,s.vias,s.findings,s.proposals,
       ...[s.boardModelMs,s.analyzeTopologyMs,s.evaluateRulesMs,s.planTrackRepairsMs,s.totalMs].map(ms),
-      s.heapDeltaBytes,s.serializedModelBytes,s.withinCliBufferLimit,s.recommendChunking)),'',chunkingPolicy].join('\n');
+      s.heapDeltaBytes,s.serializedModelBytes,s.withinCliBufferLimit,s.recommendChunking)),'',chunkingPolicy];
+  if (live) {
+    const {baseline:b,repairAndRebuild:r,drcRollback:u} = live;
+    lines.push('','## Live Hardware-in-the-Loop','',
+      row('Scenario','Total ms','Native DRC','Measurements'),'|---|---:|---|---|',
+      row('baseline',ms(b.totalMs),'Total '+b.drcTotal,
+        `Coverage complete: ${b.coverageComplete}, unknown: ${JSON.stringify(b.unknownReasons)}, pours: ${b.pouredCount}, thermal spokes: ${b.thermalSpokeCount}, snapshot: ${ms(b.snapshotMs)} ms, DRC: ${ms(b.drcMs)} ms`),
+      row('repairAndRebuild',ms(r.totalMs),'Δ '+r.drcDelta,
+        `${r.status}, saved: ${r.saved}, rebuilt layers: ${r.rebuiltPourLayers.join(', ')}, style violations: ${r.styleViolations}, coverage complete: ${r.coverageComplete}`),
+      row('drcRollback',ms(u.totalMs),'Δ '+u.drcDelta,
+        `${u.status}, rolled back: ${u.rolledBack}, verified: ${u.rollbackVerified}, saved: ${u.saved}, disk untouched: ${u.diskUntouched}`));
+  }
+  return lines.join('\n');
 }
 
 if (import.meta.main) {
-  const report = await runBenchmarkMatrix();
+  const report = await runBenchmarkMatrix({live:process.argv.includes('--live')});
   console.log(process.argv.includes('--markdown') ? formatMarkdownReport(report) : JSON.stringify(report,null,2));
 }

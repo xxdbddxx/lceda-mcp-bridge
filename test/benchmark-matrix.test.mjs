@@ -5,6 +5,33 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBenchmarkMatrix,formatMarkdownReport } from '../src/benchmark-matrix.mjs';
 
+test('default matrix needs no EDA and live metrics render only when supplied',async t => {
+  const previous = process.env.LCEDA_CLI;
+  process.env.LCEDA_CLI = join(tmpdir(),'missing-pcbilot-cli','unavailable');
+  t.after(() => {
+    if (previous === undefined) delete process.env.LCEDA_CLI;
+    else process.env.LCEDA_CLI = previous;
+  });
+  const report = await runBenchmarkMatrix();
+  assert.equal(Object.hasOwn(report,'live'),false);
+  const offline = formatMarkdownReport(report);
+  assert.doesNotMatch(offline,/Hardware-in-the-Loop/);
+  const live = {
+    baseline:{coverageComplete:true,unknownReasons:[],pouredCount:2,thermalSpokeCount:7,drcTotal:3,
+      snapshotMs:10,drcMs:20,totalMs:35},
+    repairAndRebuild:{status:'PASS',saved:true,rebuiltPourLayers:[1],drcDelta:-1,styleViolations:0,
+      coverageComplete:true,totalMs:40},
+    drcRollback:{status:'ROLLED_BACK',rolledBack:true,rollbackVerified:true,saved:false,diskUntouched:true,
+      drcDelta:2,totalMs:50},
+  };
+  const md = formatMarkdownReport({...report,live});
+  assert.ok(md.startsWith(offline+'\n\n## Live Hardware-in-the-Loop'));
+  for (const value of ['baseline | 35.000 | Total 3','thermal spokes: 7','snapshot: 10.000 ms','DRC: 20.000 ms',
+    'repairAndRebuild | 40.000 | Δ -1 | PASS','rebuilt layers: 1','style violations: 0',
+    'drcRollback | 50.000 | Δ 2 | ROLLED_BACK','verified: true, saved: false, disk untouched: true'])
+    assert.ok(md.includes(value),value);
+});
+
 test('public matrix distinguishes preflight, recovery and baseline edits without leaving copies',async t => {
   const tempRoot = await mkdtemp(join(tmpdir(),'matrix-test-'));
   t.after(() => rm(tempRoot,{recursive:true,force:true}));

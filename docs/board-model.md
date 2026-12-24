@@ -1,4 +1,4 @@
-# PCB 模型与受控改线 0.8.0
+# PCB 模型与受控改线 0.9.0
 
 使用 Node.js 24.14。`node src/mcp.mjs --mode cli` 只注册 10 个核心工具，`source: "bridge"` 返回 `BRIDGE_DISABLED_IN_CLI_MODE`。默认 `all` 注册 38 个工具。`--mode` 优先于 `LCEDA_MCP_MODE`。
 
@@ -84,6 +84,8 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 
 ## 物理拓扑与规则
 
+铜层圆弧走线（`arcs`）、圆角矩形（`RECT` roundness）、正多边形（`NGON`）与复杂多边形（`POLYGON`）焊盘均参与接触计算。`pouredMil[].fills[]` 中的热风焊盘开口十字辐条按有宽度的开放路径处理（`fill: false, lineWidth > 0`）。官方覆铜样板实测 `coverage.complete: true`，覆盖结论限于采集到的几何。
+
 拓扑按网名、铜层与几何接触划分连通分量。直线按实际线宽形成胶囊。仅有铺铜轮廓时不能推断连通。模型用 `pouredMil[].pourPrimitiveId` 关联原铺铜，按 `nonzero` 绕数处理实心填充环。反向内环可挖空，同向重叠保留铜，分离的填充岛单独参与接触计算。缺失重建数据或遇到不支持的曲线等情况时报告 `UNPARSED_POURS`。同网拓扑不能排除异网短路。
 
 `pcb_model_rules` 可按 `ruleId` 或 `category` 筛选。以下为 v2 检查集，结果 schema 仍为 `lceda.rules/v1`。长度单位为 mm，默认值仅供筛查。
@@ -101,10 +103,10 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 
 ## 受控局部改线
 
-1. `pcb_repair_plan` 对长斜线、阶梯与绕行生成 `combinedPatch`。默认净距 0.2、切角 0.3。简单候选受阻时尝试单调 Z 和受界正交 A*，再检查 45° 切角。检查跳过原因、禁布区及覆铜重建需求。规则查询参数不会自动传递给后续工具。
+1. `pcb_repair_plan` 对长斜线、阶梯与绕行生成 `combinedPatch`，默认在保持连通的前提下择优剪除 `SAME_NET_REDUNDANT_LOOP` 冗余边。仍需复核功率并联用途。可选 `repairNeckdowns: true` 对 `EXCESSIVE_NECKDOWN_LENGTH` 尝试原位加宽，仅接受通过全板净距校验的候选。默认净距 0.2、切角 0.3。简单候选受阻时尝试单调 Z 和受界正交 A*，再检查 45° 切角。规则查询参数不会自动传递给后续工具。
 2. 将补丁作为 `patch`，连同 `planHandle` 和 `documentUuid` 传给 `pcb_track_edit_apply`。默认 `apply=false` 仅预览。写入须指定 `apply=true` 与 `sessionId`。执行器校验网络、层、锁定状态和基线指纹。需要原生 DRC 时先建立 DRC 基线，执行时指定 `runNativeDrc=true`。
-3. 支持时用原生 `CommandGroup` 分组。先修改并回读，只有 `save=true` 且验证为 `PASS` 或 `NO_OP` 才调用保存。默认不保存。
-4. 复验判为 `ROLLBACK_REQUIRED` 时，默认 `autoRollback=true`，在同一会话尝试撤销最后一组命令。缺少原生撤销接口时尝试逆补丁。重新采集后文档和指纹均匹配才报告 `ROLLED_BACK`。撤销或回读校验失败报告 `DISK_RESTORE_REQUIRED`，停止编辑并按上文核验和恢复备份。关闭自动撤销时保留 `ROLLBACK_REQUIRED`。调用异常或超时须另行核查现场。
+3. `pcb_track_edit_apply` 默认不重建覆铜。启用 `rebuildPours: true` 时，在 `beginCommandGroup` 与提交之间调用 `eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer`，按改线涉及的层重建。复验通过 `allowPouredLayers` 限定允许变化的填充层。只有 `save=true` 且验证为 `PASS` 或 `NO_OP` 才保存。
+4. 复验判为 `ROLLBACK_REQUIRED` 时，默认 `autoRollback=true`，在同一会话调用 `undoLastCommandGroup` 原子撤销改线。原生覆铜重建不进入撤销历史，因此撤销后还要重建相同层。缺少原生撤销接口时，仅未重建覆铜的改线可尝试逆补丁。重新采集后文档和指纹均匹配才报告 `ROLLED_BACK`。撤销或回读校验失败报告 `DISK_RESTORE_REQUIRED`，停止编辑并按上文核验和恢复备份。关闭自动撤销时保留 `ROLLBACK_REQUIRED`。调用异常或超时须另行核查现场。
 
 ## 多文件离线解析
 
@@ -127,6 +129,20 @@ node src/benchmark-matrix.mjs --markdown
 
 两条命令分别输出 JSON 和 Markdown。七个合成场景共用本地文件模拟器，无需启动 EDA。`raw-cli` 和 `diff-only` 使用预编写补丁，后者另做事后线段 ID 差异比对。`pcbilot-guarded` 自动规划合法修复。三种模式均修好 3/3，受控模式另拦截 2/2、恢复 2/2，四项失败场景最终摘要均与初始一致。断网通过丢失线段模拟，DRC 增量 +2 由回调注入。报告中的 `after` 取自恢复前。
 
-`denseBoard` 使用双层合成板，三个受阻网络经 A* 穿过 0.5 mm 间距旋转焊盘阵列。另修复阶梯与绕行，三角环路由夹具指定删除闭合边。初始 4 条长斜线含闭合边，其余七条规则各命中一次。修复后风格项为零，保留四项制造问题。将洞内焊盘在副本中改标为 GND，验证其仍与实心铜隔离。
+`denseBoard` 使用双层合成板，三个受阻网络经 A* 穿过 0.5 mm 间距旋转焊盘阵列。规划器还自动修复阶梯、绕行并剪除三角环路的冗余边。初始 4 条长斜线含闭合边，其余七条规则各命中一次。修复后风格项为零，保留四项制造问题。将洞内焊盘在副本中改标为 GND，验证其仍与实心铜隔离。
 
-规模测试每器件两焊盘、一网三段线，每两网一孔，每百网一处长斜线。100、300、1000 器件的模型 JSON 实测分别为 88,787、270,449、909,249 字节。模型达到 32 MiB 时建议分块，此估算不含 CLI 封装。计时从建模到修复规划，规则评估复用拓扑结果，规划器包含自身复核。耗时与堆用量差值随运行环境和垃圾回收变化，未测峰值内存或在线采集延迟。
+规模测试每器件两焊盘、一网三段线，每两网一孔，每百网一处长斜线。100、300、1000 器件的模型 JSON 实测分别为 88,787、270,449、909,249 字节。模型达到 32 MiB 时建议分块，此估算不含 CLI 封装。离线计时从建模到修复规划，规则评估复用拓扑结果，规划器包含自身复核。耗时与堆用量差值随运行环境和垃圾回收变化，未测峰值内存。
+
+### 真机闭环评测
+
+`npm run benchmark` 只输出离线 Markdown。宿主机运行 `npm run benchmark:live` 追加真机表格，或用 `node src/benchmark-matrix.mjs --live` 输出含 `live` 的 JSON。命令优先使用 `LCEDA_CLI`，默认调用 `lceda-pro`。
+
+评测校验 `work/phase1/official` 下 `eprj3-example.eprj3` 与 `pcb/PCB1.epcb2` 的固定 SHA-256，完整复制目录后仅打开临时副本。新建的 headless 会话须激活 PCB `31fcc6617aca97ff`。结束时仅关闭本次会话并清理副本。三个场景分别计时。
+
+| 场景 | 验证内容 |
+|---|---|
+| baseline | 全板拓扑覆盖完整，无未知原因，覆铜和辐条计数均大于零。记录快照耗时、原生 DRC 总数及耗时 |
+| repairAndRebuild | 植入开放 U 形绕弯并保存，自动修直并重建顶层。要求 PASS、已保存、DRC 增量不大于零、目标网风格项清零且覆盖完整 |
+| drcRollback | 越界补丁使原生 DRC 增加。要求 ROLLED_BACK、指纹复验通过、未保存且工程目录 SHA-256 不变 |
+
+真机计时包含 CLI 通信。各场景的 DRC 增量以该次改线前的原生 DRC 为基准。
