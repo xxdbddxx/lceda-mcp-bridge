@@ -297,3 +297,23 @@ test('blind via spans are excluded from copper while through pads reach the oppo
   const pads = [{...pad('p',['CIRCLE',20],12),hole:['ROUND',10]}];
   assert.deepEqual(hits(id,{lines,pads}).map(f => f.layer),[2]);
 });
+
+test('rounded, regular and concave pads use their actual areas and copper boundaries', () => {
+  const l = ['POLYGON',[0,0,100,0,100,20,20,20,20,100,0,100]];
+  const r = 1.27, step = Math.PI/3, d = .227;
+  for (const [shape,area,inside,outside] of [
+    [['RECT',100,100,50],4*r*r-(4-Math.PI)*(r/2)**2,[1,1],Array(2).fill(r/2+(r/2+d)/Math.SQRT2)],
+    [['NGON',100,6],3*r*r*Math.sin(step),[0,1],[0,r*Math.sin(step)+d]],
+    [l,3600*.0254**2,[.4,1],[.508+d,1]],
+    [['POLYGON',[['R',-50,50,100,100],[-20,-20,20,-20,20,20,-20,20]]],
+      8400*.0254**2,[1,0],[.508-d,0]]
+  ]) {
+    const pads = [pad('p',shape)], vias = [via('in',...inside),{...via('out',...outside),net:'B'}];
+    const found = hits('VIA_IN_SMD_PAD',{pads,vias});
+    assert.deepEqual(found.map(f => f.evidence.viaId),['in']);
+    near(found[0].evidence.padAreaMm2,area);
+    const clearance = hits('NET_CLEARANCE_VIOLATION',{pads,vias:vias.slice(1)});
+    near(clearance[0].evidence.actualClearanceMm,.1);
+    assert.deepEqual(hits('NET_CLEARANCE_VIOLATION',{pads,vias:vias.slice(1)},{minClearanceMm:.09}),[]);
+  }
+});

@@ -228,3 +228,18 @@ test('a forced nonmonotone detour cannot replace a redundant detour', () => {
   assert.equal(r.skipped[0].reason,'CLEARANCE_CONFLICT');
   assert.equal(r.proposals.length,0);
 });
+
+test('shallow arc permits routing inside its chord disk on the center side', () => {
+  const m = board([[0,0],[3,2]]);
+  const arc = {primitiveId:'arc',net:'B',layer:1,startX:25,startY:20,endX:95,endY:20,lineWidth:4};
+  m.rawMil.arcs.push({...arc,arcAngle:-10});
+  assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,1);
+  m.rawMil.arcs[0] = arc;
+  assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,2);
+});
+
+test('first route fits the notch of a custom L pad', () => {
+  const m = board();
+  m.pads.push({...pad(0,0),shapeRawMil:['POLYGON',[-60,-60,60,-60,60,-20,-20,-20,-20,60,-60,60]]});
+  assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,1);
+});

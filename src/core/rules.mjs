@@ -1,4 +1,4 @@
-import { analyzeTopology } from './topology.mjs';
+import { analyzeTopology, padShape, pointInComplexPolygon } from './topology.mjs';
 
 export const ruleIds = ['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD',
   'SAME_NET_REDUNDANT_LOOP','CLOSE_DRILL_HOLES','NET_CLEARANCE_VIOLATION','EXCESSIVE_NECKDOWN_LENGTH'];
@@ -52,22 +52,30 @@ function settings(model,options) {
 // Match topology's mil dimensions and stadium-shaped OVAL convention.
 function padGeometry(p) {
   const [kind,w,h] = p.shapeRawMil;
-  if (!positive(w) || (kind !== 'CIRCLE' && (!positive(h) || !['RECT','ELLIPSE','OVAL'].includes(kind)))) {
+  const geometry = padShape(p);
+  if (geometry?.edges) {
+    const {edges,area} = geometry;
+    const extent = edges.reduce((r,{start}) => Math.max(r,distance(start,[p.x,p.y])),0);
+    const contains = (x,y,tol) => pointInComplexPolygon([x,y],edges) || edges.some(({start,end}) =>
+      norm(closest([start[0]-x,start[1]-y],[end[0]-x,end[1]-y])) <= tol);
+    return {kind,area,contains,extent,edges};
+  }
+  if (!geometry) {
     return {kind:typeof kind === 'string' ? kind : 'UNKNOWN',area:null,
       contains:(x,y,tol) => Math.hypot(x-p.x,y-p.y) <= tol};
   }
   const rx = w*0.0127, ry = kind === 'CIRCLE' ? rx : h*0.0127;
   const angle = p.rotationDeg*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
-  const r = Math.min(rx,ry), hx = rx-r, hy = ry-r;
+  const r = kind === 'RECT' ? geometry.cr : Math.min(rx,ry), hx = rx-r, hy = ry-r;
   function contains(x,y,tol) {
     const dx = x-p.x, dy = y-p.y;
     const u = Math.abs(c*dx+s*dy), v = Math.abs(c*dy-s*dx);
-    if (kind === 'OVAL') return Math.hypot(Math.max(0,u-hx),Math.max(0,v-hy)) <= r+tol;
-    if (kind === 'RECT') return Math.hypot(Math.max(0,u-rx),Math.max(0,v-ry)) <= tol;
+    if (kind === 'OVAL' || kind === 'RECT') return Math.hypot(Math.max(0,u-hx),Math.max(0,v-hy)) <= r+tol;
     return Math.hypot(u/(rx+tol),v/(ry+tol)) <= 1;
   }
   if (kind === 'OVAL') return {kind,area:4*(hx+hy)*r+Math.PI*r*r,contains};
-  return {kind,area:(kind === 'RECT' ? 4 : Math.PI)*rx*ry,contains};
+  if (kind === 'RECT') return {kind,area:4*rx*ry-(4-Math.PI)*r*r,contains,cr:r};
+  return {kind,area:Math.PI*rx*ry,contains};
 }
 
 function segment(line,reverse) {
@@ -285,6 +293,7 @@ function shape(p) {
     u:(p.end[0]-p.start[0])/2,v:(p.end[1]-p.start[1])/2,r:p.width/2};
   const {x,y,kind} = p;
   if (!kind || p.area === null) return {x,y,r:(p.diameter ?? 0)/2};
+  if (p.edges) return {x,y,kind,edges:p.edges,r:0};
   const [,w,h] = p.shapeRawMil, rx = w*.0127, ry = h*.0127;
   if (kind === 'CIRCLE') return {x,y,r:rx};
   const angle = p.rotationDeg*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
@@ -292,10 +301,13 @@ function shape(p) {
     const r = Math.min(rx,ry);
     return {x,y,u:c*(rx-r)-s*(ry-r),v:s*(rx-r)+c*(ry-r),r};
   }
-  return {x,y,kind,rx,ry,c,s,r:0};
+  const r = p.cr ?? 0;
+  return {x,y,kind,rx:rx-r,ry:ry-r,c,s,r};
 }
 
-function support({x,y,u,v,kind,c,s,rx,ry},dx,dy) {
+function support({x,y,u,v,kind,c,s,rx,ry,edges},dx,dy) {
+  if (kind === 'NGON') return edges.reduce((best,{start}) =>
+    (start[0]-best[0])*dx+(start[1]-best[1])*dy > 0 ? start : best,edges[0].start);
   if (!kind) {
     if (!u && !v) return [x,y];
     const sign = Math.sign(u*dx+v*dy);
@@ -318,6 +330,13 @@ function closest(a,b) {
 // GJK distance. A supporting line bounds the remaining error. For intersecting
 // cores only the sign matters, including at a configured zero clearance.
 function gap(a,b) {
+  if (a.kind === 'POLYGON') {
+    // Boundary distances also handle holes and containment by the other shape.
+    const d = a.edges.reduce((min,e) => Math.min(min,gap(shape(e),b)),Infinity);
+    const point = b.edges ? b.edges[0].start : [b.x,b.y];
+    return d > 0 && pointInComplexPolygon(point,a.edges) ? -d : d;
+  }
+  if (b.kind === 'POLYGON') return gap(b,a);
   const radius = a.r+b.r;
   function extreme(x,y) {
     const p = support(a,x,y), q = support(b,-x,-y);
@@ -403,7 +422,7 @@ function inspectPairs(lines,pads,vias,opts,record,unknown) {
     if (!active && !hole && !via) return;
     const smd = active && p.holeRawMil === null && layer !== null;
     const clearance = Math.max(minClearanceMm,gaps.get(p.net) ?? 0);
-    const padRadius = p.area ? Math.hypot(p.shapeRawMil[1],p.shapeRawMil[2] ?? 0)*.0127 : 0;
+    const padRadius = p.extent ?? (p.area ? Math.hypot(p.shapeRawMil[1],p.shapeRawMil[2] ?? 0)*.0127 : 0);
     const margin = Math.max((p.width ?? p.diameter ?? 0)/2+clearance,padRadius+clearance,
       p.start ? 0 : Math.max(padRadius,(p.diameter ?? 0)/2)+tol,hole ? hole/2+drillMargin : 0);
     const x = p.start?.[0] ?? p.x, y = p.start?.[1] ?? p.y;

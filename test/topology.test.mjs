@@ -293,3 +293,53 @@ test('poured primitives are sorted, unique within poured and fingerprinted', () 
   board.poured[1].primitiveId = 'q';
   assert.throws(() => boardModel(fixture(board)),/DUPLICATE_PRIMITIVE_ID/);
 });
+
+test('four open thermal spokes bridge a circular clearance without filling open paths', () => {
+  const copper = solid(outer,[155,50,'ARC',180,195,50,'ARC',180,155,50]);
+  const spokes = [[22,0],[-22,0],[0,22],[0,-22]].map(([x,y]) =>
+    ({fill:false,lineWidth:10,rings:[[175,50,'L',175+x,50+y]]}));
+  const result = analyze(plane(copper,...spokes));
+  assert.equal(result.coverage.complete,true);
+  assert.equal(result.nets[0].status,'connected');
+  assert.equal(analyze(plane(copper)).nets[0].status,'disconnected');
+  const open = {fill:false,lineWidth:10,rings:[[0,50,0,100,200,100,200,50]]};
+  assert.equal(analyze(plane(open)).nets[0].connectedComponents.length,3);
+  const pocket = plane(open);
+  pocket.pads[0].y = 75;
+  assert.equal(analyze(pocket).nets[0].connectedComponents.length,3);
+  for (const bad of [{...open,lineWidth:0},{...open,rings:[[1,1,1,1]]}])
+    assert.deepEqual(analyze(plane(bad)).coverage.unknownReasons,['UNPARSED_POURS']);
+});
+
+test('copper arcs join tracks, exclude the chord and ignore non-copper layers', () => {
+  const lines = [line('a',-20,0,0,0),line('b',100,0,120,0)];
+  const arc = {...line('arc',0,0,100,0),arcAngle:180};
+  const arcs = [arc,{primitiveId:'silk',layer:3,net:'N'}];
+  const result = analyze({lines,arcs});
+  assert.equal(result.coverage.complete,true);
+  assert.equal(result.nets[0].status,'connected');
+  assert.equal(analyze({arcs,vias:[via('v',50,0)]}).nets[0].status,'disconnected');
+  for (const bad of [{primitiveId:'raw',net:'N',layer:1},{...arc,arcAngle:360},{...arc,endX:0}])
+    assert.deepEqual(analyze({arcs:[bad]}).coverage.unknownReasons,['UNPARSED_ARCS']);
+});
+
+test('rounded corners, regular polygons and rotated reentrant pad edges', () => {
+  const l = ['POLYGON',[0,0,100,0,100,20,20,20,20,100,0,100]];
+  for (const [shape,inside,outside] of [
+    [['RECT',100,100,80],[38,38],[49,49]],
+    [['NGON',100,6],[49,0],[0,49]], [['NGON',100,8],[49,0],[47,19]],
+    [l,[10,60],[60,60]]
+  ]) {
+    for (const [x,y,status] of [[...inside,'connected'],[...outside,'disconnected']]) {
+      const pads = [pad('p',100,100,shape,1,90),pad('q',100-y,100+x,['CIRCLE',1])];
+      assert.equal(analyze({pads}).nets[0].status,status);
+    }
+  }
+  const vias = [via('v',55,55)];
+  for (const [round,status] of [[0,'connected'],[100,'disconnected']]) {
+    const pads = [pad('p',0,0,['RECT',100,100,round])];
+    assert.equal(analyze({pads,vias}).nets[0].status,status);
+  }
+  for (const shape of [['RECT',20,20,101],['NGON',30,65],['POLYGON',[0,0,1,1,2,2]]])
+    assert.deepEqual(analyze({pads:[pad('p',0,0,shape)]}).coverage.unknownReasons,['COMPLEX_PAD_SHAPE']);
+});

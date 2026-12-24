@@ -1,4 +1,4 @@
-import { analyzeTopology, pathPointsMil } from './topology.mjs';
+import { analyzeTopology, pathPointsMil, padShape, pointInComplexPolygon, arcPoints } from './topology.mjs';
 import { evaluateRules } from './rules.mjs';
 
 const dist = ([x,y],[u,v]) => Math.hypot(x-u,y-v);
@@ -88,7 +88,14 @@ function ellipseDistance({start,end},a,b) {
   return Math.min(endpoint(start),endpoint(end));
 }
 
-function padObstacle({x,y,rotationDeg,shapeRawMil:[kind,w,h]}) {
+function padObstacle(p) {
+  const {x,y,rotationDeg,shapeRawMil:[kind,w,h]} = p;
+  const geometry = padShape(p);
+  if (geometry?.edges) {
+    const {box:bounds,edges} = geometry;
+    return {bounds,distance:l => pointInComplexPolygon(l.start,edges) ? 0 :
+      edges.reduce((d,e) => Math.min(d,segmentDistance(l,e)),Infinity)};
+  }
   const disk = r => ({bounds:box([x,y],[x,y],r),distance:l => pointDistance([x,y],l)-r});
   if (kind === 'CIRCLE' && positive(w)) return disk(w*0.0127);
   if (!positive(w) || !positive(h)) return disk(0.5);
@@ -96,7 +103,11 @@ function padObstacle({x,y,rotationDeg,shapeRawMil:[kind,w,h]}) {
   const angle = rotationDeg*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
   const local = ([u,v]) => [(u-x)*c+(v-y)*s,(v-y)*c-(u-x)*s];
   let measure;
-  if (kind === 'RECT') measure = polygonDistance([[-a,-b],[a,-b],[a,b],[-a,b]]);
+  if (kind === 'RECT') {
+    const r = geometry?.cr ?? 0, h = a-r, k = b-r;
+    const core = polygonDistance([[-h,-k],[h,-k],[h,k],[-h,k]]);
+    measure = l => core(l)-r;
+  }
   else if (kind === 'OVAL') {
     const r = Math.min(a,b), axis = {start:[r-a,r-b],end:[a-r,b-r]};
     measure = l => segmentDistance(l,axis)-r;
@@ -166,10 +177,15 @@ function obstacleIndex(model,multi,deleted) {
     if (region && Array.isArray(p.ruleTypes) && !p.ruleTypes.some(t => [1,5].includes(Number(t)))) continue;
     const layer = outline || (region && (!p.layer || p.layer === multi)) ? null : p.layer;
     const net = region || outline ? null : p.net;
-    const points = rawPoints(p);
-    if (!points.length) continue;
     const width = p.lineWidth ?? p.width;
     const r = positive(width) && !outline && !region ? mm(width)/2 : 0;
+    const arc = kind === 'arcs' && arcPoints(p);
+    if (arc) {
+      for (const edge of edges(arc)) stroke(edge,r,layer,net);
+      continue;
+    }
+    const points = rawPoints(p);
+    if (!points.length) continue;
     if (kind === 'arcs') {
       const rx = p.referenceX ?? p.referencePoint?.x ?? p.referencePointX ?? p.midX;
       const ry = p.referenceY ?? p.referencePoint?.y ?? p.referencePointY ?? p.midY;

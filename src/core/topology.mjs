@@ -27,13 +27,63 @@ function linesTouch({start:a,end:b,width:w},{start:c,end:d,width:h},tol) {
     length(closest(ac,bc)),length(closest(ad,bd))) <= (w+h)/2+tol;
 }
 
-function padShape(p) {
-  const [kind,w,h] = p.shapeRawMil;
+function pathNode(paths,filled,width) {
+  const edges = [], vertices = [];
+  let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+  for (const points of paths) {
+    if (!points?.length) return null;
+    const before = edges.length;
+    vertices.push(points[0]);
+    let start = filled ? points.at(-1) : points[0];
+    for (const end of points) {
+      const [x,y] = end;
+      left = Math.min(left,x); bottom = Math.min(bottom,y);
+      right = Math.max(right,x); top = Math.max(top,y);
+      if (start[0] !== x || start[1] !== y) edges.push({start,end,width});
+      start = end;
+    }
+    if (edges.length === before) return null;
+  }
+  const r = width/2;
+  return {edges,vertices,filled,box:[left-r,bottom-r,right+r,top+r]};
+}
+
+const strokePoints = source => Array.isArray(source) &&
+  pathPointsMil(source)?.map(([x,y]) => [x*.0254,y*.0254]);
+
+export function arcPoints({startX,startY,endX,endY,arcAngle}) {
+  if (![startX,startY,endX,endY,arcAngle].every(Number.isFinite)) return null;
+  return strokePoints([startX,startY,'ARC',arcAngle,endX,endY]);
+}
+
+export function padShape(p) {
+  const [kind,w,h,round = 0] = p.shapeRawMil;
+  const angle = p.rotationDeg*Math.PI/180, c = Math.cos(angle), s = Math.sin(angle);
+  const world = ([x,y]) => [p.x+c*x-s*y,p.y+s*x+c*y];
+  if (kind === 'POLYGON') {
+    if (!Array.isArray(w) || !w.length) return null;
+    const rings = (Array.isArray(w[0]) ? w : [w]).map(parseRing);
+    if (rings.some(r => !r)) return null;
+    let area = 0;
+    for (const ring of rings) {
+      const origin = ring[0];
+      const signed = ring.reduce((sum,q,i) => sum+cross(sub(ring.at(i-1),origin),sub(q,origin)),0)/2;
+      if (!signed) return null;
+      area += signed;
+    }
+    return {kind,area:Math.abs(area),...pathNode(rings.map(r => r.map(world)),true,0)};
+  }
   if (!positive(w)) return null;
-  if (kind === 'CIRCLE') return {radius:w*0.0254/2};
+  const rx = w*.0127, ry = h*.0127;
+  if (kind === 'CIRCLE') return {radius:rx};
+  if (kind === 'NGON' && Number.isInteger(h) && h >= 3 && h <= 64) {
+    const step = 2*Math.PI/h;
+    const points = Array.from({length:h},(_,i) => world([rx*Math.cos(i*step),rx*Math.sin(i*step)]));
+    return {kind,area:h*rx*rx*Math.sin(step)/2,...pathNode([points],true,0)};
+  }
   if (!positive(h) || !['RECT','ELLIPSE','OVAL'].includes(kind)) return null;
-  const angle = p.rotationDeg*Math.PI/180;
-  return {kind,rx:w*0.0254/2,ry:h*0.0254/2,c:Math.cos(angle),s:Math.sin(angle)};
+  if (kind === 'RECT' && (!Number.isFinite(round) || round < 0 || round > 100)) return null;
+  return {kind,rx,ry,c,s,cr:kind === 'RECT' ? Math.min(rx,ry)*(round/100) : 0};
 }
 
 // Extreme point in direction d. Rotate the direction into pad coordinates,
@@ -51,8 +101,8 @@ function support(p,d) {
   }
   const u = c*d[0]+s*d[1], v = c*d[1]-s*d[0];
   let a = rx*Math.sign(u), b = ry*Math.sign(v);
-  if (kind === 'OVAL') {
-    const r = Math.min(rx,ry), n = Math.hypot(u,v);
+  if (kind === 'OVAL' || p.cr) {
+    const r = p.cr || Math.min(rx,ry), n = Math.hypot(u,v);
     if (!n) return [x,y];
     a = (rx-r)*Math.sign(u)+r*u/n;
     b = (ry-r)*Math.sign(v)+r*v/n;
@@ -146,34 +196,19 @@ function pourNodes(parts,copper) {
   for (const {primitiveId,layer,fills} of parts) {
     if (!copper.has(layer) || !Array.isArray(fills) || !fills.length) return null;
     for (const [i,f] of fills.entries()) {
-      if (f?.fill !== true || !Array.isArray(f.rings) || !f.rings.length ||
-          !Number.isFinite(f.lineWidth ?? 0)) return null;
-      const width = Math.max(0,f.lineWidth ?? 0)*0.0254;
-      const edges = [], vertices = [];
-      let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
-      for (const source of f.rings) {
-        const ring = parseRing(source);
-        if (!ring) return null;
-        vertices.push(ring[0]);
-        let start = ring.at(-1);
-        for (const end of ring) {
-          const [x,y] = end;
-          left = Math.min(left,x); bottom = Math.min(bottom,y);
-          right = Math.max(right,x); top = Math.max(top,y);
-          if (start[0] !== x || start[1] !== y) edges.push({start,end,width});
-          start = end;
-        }
-      }
-      const r = width/2;
-      nodes.push({id:primitiveId+'#'+(f.id || i),layers:[layer],edges,vertices,
-        box:[left-r,bottom-r,right+r,top+r]});
+      if (typeof f?.fill !== 'boolean' || !Array.isArray(f.rings) || !f.rings.length ||
+          !Number.isFinite(f.lineWidth ?? 0) || (!f.fill && !positive(f.lineWidth))) return null;
+      const width = Math.max(0,f.lineWidth ?? 0)*.0254;
+      const node = pathNode(f.rings.map(f.fill ? parseRing : strokePoints),f.fill,width);
+      if (!node) return null;
+      nodes.push({id:primitiveId+'#'+(f.id || i),layers:[layer],...node});
     }
   }
   return byId(nodes);
 }
 
 // Sum signed crossings across all rings so opposite windings cancel in holes.
-function pointInComplexPolygon([x,y],edges) {
+export function pointInComplexPolygon([x,y],edges) {
   let winding = 0;
   for (const {start:[a,b],end:[c,d]} of edges) {
     if ((b > y) === (d > y)) continue;
@@ -192,15 +227,15 @@ function touches(a,b,tol) {
   if (!a.edges && !b.edges) return a.start && b.start ? linesTouch(a,b,tol) : shapesTouch(a,b,tol);
   if (!a.edges) return touches(b,a,tol);
   if (b.edges) {
-    if (a.vertices.some(p => pointInComplexPolygon(p,b.edges)) ||
-        b.vertices.some(p => pointInComplexPolygon(p,a.edges))) return true;
+    if (b.filled && a.vertices.some(p => pointInComplexPolygon(p,b.edges)) ||
+        a.filled && b.vertices.some(p => pointInComplexPolygon(p,a.edges))) return true;
     return a.edges.some(e => {
       const box = bounds(e);
       return overlaps(box,b.box,tol) && b.edges.some(f => overlaps(box,bounds(f),tol) && linesTouch(e,f,tol));
     });
   }
   const box = bounds(b);
-  return pointInComplexPolygon(b.start ?? [b.x,b.y],a.edges) ||
+  return a.filled && pointInComplexPolygon(b.start ?? [b.x,b.y],a.edges) ||
     a.edges.some(e => overlaps(bounds(e),box,tol) && touches(e,b,tol));
 }
 
@@ -342,8 +377,15 @@ export function analyzeTopology(model, options = {}) {
   for (const key of rawKeys) {
     for (const p of model.rawMil[key].toSorted((a,b) => compare(a.primitiveId,b.primitiveId))) {
       const layer = Number.isInteger(p.layer) ? p.layer : null;
-      if (key === 'polylines' && layer !== null && !copper.has(layer)) continue;
+      if ((key === 'polylines' || key === 'arcs') && layer !== null && !copper.has(layer)) continue;
       const net = typeof p.net === 'string' && p.net ? p.net : null;
+      if (key === 'arcs' && copper.has(layer) && net?.trim() && index.has(net) && positive(p.lineWidth)) {
+        const points = arcPoints(p);
+        if (points) {
+          index.get(net).nodes.push({id:p.primitiveId,layers:[layer],...pathNode([points],false,p.lineWidth*.0254)});
+          continue;
+        }
+      }
       if (key === 'pours' && net?.trim() && index.has(net)) {
         const nodes = pourNodes(poured.get(p.primitiveId),copper);
         if (nodes) {
