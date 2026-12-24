@@ -67,7 +67,7 @@ test('vias, multilayer pads and crossing traces block only the affected candidat
   }
 });
 
-test('locked lines, cycles, mixed widths and lost branch connections are refused', () => {
+test('locked lines, cycles that would introduce detours, mixed widths and lost branch connections are refused', () => {
   const m = board();
   m.lines[0].locked = true;
   assert.equal(planTrackRepairs(m).skipped[0].reason,'LOCKED_LINE');
@@ -242,4 +242,59 @@ test('first route fits the notch of a custom L pad', () => {
   const m = board();
   m.pads.push({...pad(0,0),shapeRawMil:['POLYGON',[-60,-60,60,-60,60,-20,-20,-20,-20,60,-60,60]]});
   assert.equal(planTrackRepairs(m).proposals[0].candidateIndex,1);
+});
+
+test('loop removal prefers the diagonal and preserves connected terminals', () => {
+  const m = board([[0,0],[2,0],[2,2],[0,0]]);
+  m.pads = [pad(0,0,'A'),pad(2,2,'A')];
+  const plan = planTrackRepairs(m);
+  assert.deepEqual(plan.combinedPatch,{deleteLineIds:['l2'],addLines:[]});
+  assert.equal(plan.proposals[0].findingRuleId,'SAME_NET_REDUNDANT_LOOP');
+  const after = patched(m,plan.combinedPatch);
+  assert.equal(analyzeTopology(after).nets[0].status,'connected');
+  assert.deepEqual(evaluateRules(after).findings,[]);
+  for (const l of m.lines) l.locked = true;
+  assert.equal(planTrackRepairs(m).skipped[0].reason,'LOCKED_LINE');
+});
+
+test('parallel edges retain the wider trunk and resolve multiple cycles deterministically', () => {
+  const m = board([[0,0],[2,0],[0,0]]);
+  m.lines[0].width = 1;
+  assert.deepEqual(planTrackRepairs(m).combinedPatch.deleteLineIds,['l1']);
+  m.lines.push({...m.lines[1],id:'l2'});
+  assert.deepEqual(planTrackRepairs(m).combinedPatch.deleteLineIds,['l1','l2']);
+  m.lines[1].locked = true;
+  assert.deepEqual(planTrackRepairs(m).combinedPatch.deleteLineIds,['l0','l2']);
+});
+
+test('a unique midpoint pad prevents removal of the preferred edge', () => {
+  const m = board([[0,0],[2,0],[2,2],[0,0]]);
+  m.pads = [pad(1,1,'A'),pad(2,0,'A')];
+  const plan = planTrackRepairs(m);
+  assert.deepEqual(plan.proposals[0].deleteLineIds,['l0']);
+  assert.equal(analyzeTopology(patched(m,plan.combinedPatch)).nets[0].status,'connected');
+});
+
+test('neckdown widening requires opt-in and preserves mixed-width segment endpoints', () => {
+  const m = board([[0,0],[1,0],[2,0],[4,0]]);
+  m.lines[1].width = .2;
+  m.lines[2].width = 1;
+  assert.equal(planTrackRepairs(m).proposals.length,0);
+  assert.throws(() => planTrackRepairs(m,{repairNeckdowns:1}),/INVALID_REPAIR_OPTIONS/);
+  const opts = {repairNeckdowns:true};
+  const plan = planTrackRepairs(m,opts);
+  assert.equal(plan.proposals[0].lengthDeltaMm,0);
+  assert.deepEqual(plan.combinedPatch.addLines,m.lines.slice(0,2).map(({start,end}) =>
+    ({net:'A',layer:1,width:1,start,end})));
+  assert.deepEqual(evaluateRules(patched(m,plan.combinedPatch)).findings,[]);
+  m.pads = [pad(.5,.45),pad(.6,-.45)];
+  const blocked = planTrackRepairs(m,opts);
+  assert.equal(blocked.skipped[0].reason,'CLEARANCE_CONFLICT');
+  assert.deepEqual(blocked.combinedPatch,{deleteLineIds:[],addLines:[]});
+});
+
+test('unassigned loops have no net connectivity baseline and are skipped', () => {
+  const m = board([[0,0],[2,0],[0,0]]);
+  for (const l of m.lines) l.net = '';
+  assert.equal(planTrackRepairs(m).skipped[0].reason,'HETEROGENEOUS_SEGMENTS');
 });

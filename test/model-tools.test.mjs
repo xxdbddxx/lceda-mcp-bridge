@@ -239,3 +239,14 @@ test('rules tool filters engineering findings and forwards per-net limits', asyn
     assert.deepEqual(r.findings.map(f => f.ruleId),id.startsWith('NET_') || id.startsWith('EXCESSIVE_') ? [id] : []);
   }
 });
+
+test('repair tool widens only on request using the configured net width', async () => {
+  const {raw,call} = setup();
+  raw.board.lines = [{primitiveId:'a',net:'A',layer:1,lineWidth:10,primitiveLock:false,
+    startX:0,startY:0,endX:100,endY:0}];
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  const args = {...doc,handle,minNetWidthsMm:{A:1}};
+  assert.equal((await call('pcb_repair_plan',args)).proposals.length,0);
+  const plan = await call('pcb_repair_plan',{...args,repairNeckdowns:true});
+  assert.deepEqual(plan.combinedPatch.addLines.map(l => l.width),[1]);
+});

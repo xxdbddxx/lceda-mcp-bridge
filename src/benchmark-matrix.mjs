@@ -165,11 +165,12 @@ async function denseBenchmark() {
   const ruleOptions = {minClearanceMm:.05,netClearancesMm:{VM:.3},minNetWidthsMm:{VM:1}};
   const initial = evaluateRules(model,ruleOptions);
   const initialFindingsByRule = initial.summary.byRule;
-  const allowedNets = [...routes,'STAIR','BEND'];
-  const {proposals,combinedPatch} = planTrackRepairs(model,{allowedNets,ruleOptions,clearanceMm:.05,gridStepMm:.2});
-  // The planner only replaces open chains. This fixture explicitly authorizes removing the closing edge.
-  const plan = createEditPlan(model,{allowedNets:[...allowedNets,'LOOP'],allowedLayers:[1],requireBackup:false,ruleOptions});
-  const patch = {...combinedPatch,deleteLineIds:[...combinedPatch.deleteLineIds,'closing']};
+  const allowedNets = [...routes,'STAIR','BEND','LOOP'];
+  const {proposals,combinedPatch:patch} = planTrackRepairs(model,{allowedNets,ruleOptions,clearanceMm:.05,gridStepMm:.2});
+  const automaticRepairs = proposals.length;
+  assert.equal(automaticRepairs,6);
+  assert.deepEqual(proposals.find(p => p.net === 'LOOP').deleteLineIds,['closing']);
+  const plan = createEditPlan(model,{allowedNets,allowedLayers:[1],requireBackup:false,ruleOptions});
   let after = model;
   const result = await executeTrackEdit({plan,patch,apply:true,ruleOptions,readSnapshot:async () => after,
     applyPatch:async ({deleteLineIds,addLines}) => {
@@ -214,7 +215,7 @@ async function denseBenchmark() {
       assert.ok(right < a || left > a+w || high < b-h || low > b);
     }
   }
-  return {initialFindingsByRule,gndPourConnected,aStarRoutes,connectivityPreserved,repairedStyleViolations,
+  return {initialFindingsByRule,automaticRepairs,gndPourConnected,aStarRoutes,connectivityPreserved,repairedStyleViolations,
     remainingManufacturing:final.summary.byCategory.manufacturing};
 }
 
@@ -282,7 +283,7 @@ export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy
       s.writes,s.before.violations+' → '+s.after.violations,ms(s.before.lengthMm)+' → '+ms(s.after.lengthMm),
       s.after.connected,s.drcDelta,s.restored,s.intact))),'',
     '## Dense Board','',
-    'Synthetic 0.5 mm QFP row. Five planned repairs plus one fixture-specified loop edge deletion.','',
+    'Synthetic 0.5 mm QFP row. '+denseBoard.automaticRepairs+' automatic repairs including redundant loop removal.','',
     row('Rule','Initial findings'),'|---|---:|',
     ...Object.entries(denseBoard.initialFindingsByRule).map(([id,n]) => row(id,n)),'',
     row('GND connected / cutout isolated','A* crossings','Connectivity preserved','Style remaining','Manufacturing remaining'),

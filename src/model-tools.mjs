@@ -87,13 +87,17 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   const analysis = {...page,copperLayerIds:z.array(layer).min(1).optional(),multiLayerId:layer.optional(),
     toleranceMm:z.number().finite().nonnegative().optional(),net:z.string().min(1).optional()};
   const threshold = z.number().finite().positive().optional();
+  const minNetWidthsMm = z.record(z.string(),z.union([z.number().finite().positive(),
+        z.object({minWidthMm:z.number().finite().positive(),maxNeckdownMm:threshold}).strict()])).optional();
   const ids = z.array(z.string()).optional();
   const exceptions = z.object({exemptNets:ids,thermalPadIds:ids,exemptViaIds:ids}).strict().optional();
   register('pcb_repair_plan','基于冻结模型规划修线，返回毫米单位的候选补丁，不写入画布。',
     {handle:page.handle,documentUuid:page.documentUuid,allowedNets:z.array(z.string().min(1)).optional(),
+      repairNeckdowns:z.boolean().default(false),minNetWidthsMm,
       clearanceMm:threshold,chamferMm:z.number().finite().nonnegative().optional(),maxChamferMm:threshold,exceptions},
     args => planTrackRepairs(frozen(args),{allowedNets:args.allowedNets,clearanceMm:args.clearanceMm,
-      chamferMm:args.chamferMm,ruleOptions:{maxChamferMm:args.maxChamferMm,exceptions:args.exceptions}}));
+      repairNeckdowns:args.repairNeckdowns,chamferMm:args.chamferMm,
+      ruleOptions:{minNetWidthsMm:args.minNetWidthsMm,maxChamferMm:args.maxChamferMm,exceptions:args.exceptions}}));
   const point = z.tuple([z.number().finite(),z.number().finite()]);
   register('pcb_track_edit_apply','按改版计划预览毫米走线补丁。仅 apply=true 写入指定 CLI 会话，默认不保存。',
     {planHandle:page.handle,documentUuid:page.documentUuid,sessionId:sessionId.optional(),
@@ -148,8 +152,7 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
       minClearanceMm:z.number().finite().nonnegative().optional(),
       netClearancesMm:z.record(z.string(),z.number().finite().positive()).optional(),
       maxNeckdownLengthMm:threshold,neckdownRatio:z.number().finite().gt(1).optional(),
-      minNetWidthsMm:z.record(z.string(),z.union([z.number().finite().positive(),
-        z.object({minWidthMm:z.number().finite().positive(),maxNeckdownMm:threshold}).strict()])).optional(),
+      minNetWidthsMm,
       ruleId:z.enum(ruleIds).optional(),
       category:z.enum(['style','manufacturing']).optional()},
     args => {

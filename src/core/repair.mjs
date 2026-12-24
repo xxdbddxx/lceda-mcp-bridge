@@ -314,11 +314,42 @@ function sliceIndex(model,topology) {
   return {singleNetSlice,lines,counts};
 }
 
+const loopRule = 'SAME_NET_REDUNDANT_LOOP', neckRule = 'EXCESSIVE_NECKDOWN_LENGTH';
+
+function breakLoop(current,orig,cycles,baseCount,opts,tol) {
+  const diagonal = ({start:a,end:b}) => Math.abs(a[0]-b[0]) > tol && Math.abs(a[1]-b[1]) > tol;
+  const candidates = orig.filter(l => !l.locked).sort((a,b) =>
+    diagonal(b)-diagonal(a) || a.width-b.width || dist(b.start,b.end)-dist(a.start,a.end) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const removed = [];
+  let trial = current, topology;
+  for (let i = 0; i < cycles; i++) {
+    const edge = candidates.find(l => {
+      if (removed.includes(l)) return false;
+      const next = {...trial,lines:trial.lines.filter(e => e.id !== l.id)};
+      const t = analyzeTopology(next,opts);
+      if (t.nets[0].connectedComponents.length > baseCount) return false;
+      trial = next;
+      topology = t;
+      return true;
+    });
+    if (!edge) break;
+    removed.push(edge);
+  }
+  if (!removed.length) return;
+  const signature = f => JSON.stringify([f.ruleId,f.layer,f.primitiveIds]);
+  const before = new Set(evaluateRules(current,opts).findings.map(signature));
+  const check = evaluateRules(trial,{...opts,topologyResult:topology});
+  if (check.findings.some(f => !before.has(signature(f)) ||
+      (f.ruleId === loopRule && f.primitiveIds.some(id => orig.some(l => l.id === id))))) return;
+  return {removed,trial,count:topology.nets[0].connectedComponents.length};
+}
+
 export function planTrackRepairs(model,options = {}) {
   if (model?.schema !== 'lceda.board/v1') throw Error('INVALID_BOARD_MODEL');
   if (!plain(options)) invalid();
-  const {allowedNets,clearanceMm = 0.2,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
-  if (!positive(searchMarginMm) || !positive(gridStepMm) || !plain(ruleOptions) || !Number.isFinite(clearanceMm) || clearanceMm <= 0 ||
+  const {repairNeckdowns = false,allowedNets,clearanceMm = 0.2,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
+  if (typeof repairNeckdowns !== 'boolean' || !positive(searchMarginMm) || !positive(gridStepMm) || !plain(ruleOptions) || !Number.isFinite(clearanceMm) || clearanceMm <= 0 ||
       !Number.isFinite(chamferMm) || chamferMm < 0 || chamferMm > (ruleOptions.maxChamferMm ?? 0.4) ||
       (allowedNets !== undefined && (!Array.isArray(allowedNets) ||
         [...allowedNets].some(n => typeof n !== 'string' || !n.trim())))) invalid();
@@ -331,26 +362,69 @@ export function planTrackRepairs(model,options = {}) {
     if (['INVALID_RULE_OPTIONS','INVALID_TOPOLOGY_OPTIONS'].includes(e.message)) invalid();
     throw e;
   }
-  const targets = rules.findings.filter(f => f.category === 'style' && (!allowedNets || allowedNets.includes(f.net)));
+  const targets = rules.findings.filter(f => (f.category === 'style' || (repairNeckdowns && f.ruleId === neckRule)) &&
+    (!allowedNets || allowedNets.includes(f.net))).sort((a,b) => (b.ruleId === loopRule)-(a.ruleId === loopRule));
   const byId = new Map(model.lines.map(l => [l.id,l]));
   const proposals = [], skipped = [], deleted = new Set();
   const slices = sliceIndex(model,topology), index = obstacleIndex(model,multiLayerId,deleted);
   const pours = new Set(model.rawMil.pours.map(p => p.layer));
   let next = 0;
-  for (const {ruleId:findingRuleId,net,layer,primitiveIds} of targets) {
+  function withId(l) {
+    let id;
+    do { id = 'repair:'+next++; } while (byId.has(id));
+    return {...l,id,locked:false};
+  }
+  for (const {ruleId:findingRuleId,net,layer,primitiveIds,evidence} of targets) {
     const key = {findingRuleId,net,layer};
     const skip = reason => skipped.push({...key,primitiveIds,reason});
     const orig = primitiveIds.map(id => byId.get(id));
+    if (!net || !slices.counts.has(net)) { skip('HETEROGENEOUS_SEGMENTS'); continue; }
+    const current = slices.singleNetSlice(net);
+    const overlap = primitiveIds.some(id => deleted.has(id));
+    function accept(trial,count,removed,addLines,candidateIndex) {
+      slices.lines.set(net,trial.lines);
+      slices.counts.set(net,count);
+      const deleteLineIds = removed.map(l => l.id).sort();
+      for (const id of deleteLineIds) deleted.add(id);
+      for (const l of trial.lines.slice(trial.lines.length-addLines.length)) index.addLine(l);
+      const beforeLengthMm = length(removed), afterLengthMm = length(addLines);
+      proposals.push({...key,deleteLineIds,addLines,beforeLengthMm,afterLengthMm,
+        lengthDeltaMm:afterLengthMm-beforeLengthMm,candidateIndex,pourRebuildRecommended:pours.has(layer)});
+    }
+    if (findingRuleId === loopRule) {
+      if (overlap) { skip('OVERLAPPING_PROPOSAL'); continue; }
+      if (orig.every(l => l.locked)) { skip('LOCKED_LINE'); continue; }
+      const result = breakLoop(current,orig,Math.max(1,evidence?.cycleCount ?? 1),slices.counts.get(net),ruleOptions,tol);
+      if (result) accept(result.trial,result.count,result.removed,[],1);
+      else skip(orig.some(l => l.locked) ? 'LOCKED_LINE' : 'NON_SIMPLE_CHAIN');
+      continue;
+    }
     const {width} = orig[0];
     if (orig.some(l => l.locked)) { skip('LOCKED_LINE'); continue; }
-    if (!net || !Number.isFinite(width) || width <= 0 ||
+    if (overlap) { skip('OVERLAPPING_PROPOSAL'); continue; }
+    if (findingRuleId === neckRule) {
+      const targetWidth = evidence?.referenceTrunkWidthMm;
+      if (!positive(targetWidth)) { skip('HETEROGENEOUS_SEGMENTS'); continue; }
+      const addLines = orig.map(({start,end}) => ({net,layer,width:targetWidth,start,end}));
+      if (!addLines.every(l => index.clear(l,clearanceMm))) { skip('CLEARANCE_CONFLICT'); continue; }
+      const added = addLines.map(withId);
+      const trial = {...current,lines:current.lines.filter(l => !primitiveIds.includes(l.id))
+        .concat(added)};
+      const t = analyzeTopology(trial,ruleOptions), count = t.nets[0].connectedComponents.length;
+      if (count > slices.counts.get(net)) { skip('NON_SIMPLE_CHAIN'); continue; }
+      const check = evaluateRules(trial,{...ruleOptions,topologyResult:t});
+      if (check.findings.some(f => f.ruleId === neckRule && f.primitiveIds.some(id => added.some(l => l.id === id)))) {
+        skip('STYLE_CONFLICT'); continue;
+      }
+      accept(trial,count,orig,addLines,1);
+      continue;
+    }
+    if (!positive(width) ||
         orig.some(l => l.net !== net || l.layer !== layer || l.width !== width)) {
       skip('HETEROGENEOUS_SEGMENTS'); continue;
     }
-    if (primitiveIds.some(id => deleted.has(id))) { skip('OVERLAPPING_PROPOSAL'); continue; }
     const ends = endpoints(orig,tol);
     if (!ends) { skip('NON_SIMPLE_CHAIN'); continue; }
-    const current = slices.singleNetSlice(net);
     const remaining = current.lines.filter(l => !primitiveIds.includes(l.id));
     const clear = (start,end) => index.clear({net,layer,width,start,end},clearanceMm);
     let best, reason = 'CLEARANCE_CONFLICT', collisionFree = false;
@@ -372,11 +446,7 @@ export function planTrackRepairs(model,options = {}) {
       if (best && afterLengthMm >= best.afterLengthMm-1e-12) continue;
       if (!addLines.every(l => clear(l.start,l.end))) continue;
       collisionFree = true;
-      const added = addLines.map(l => {
-        let id;
-        do { id = 'repair:'+next++; } while (byId.has(id));
-        return {...l,id,locked:false};
-      });
+      const added = addLines.map(withId);
       const trial = {...current,lines:remaining.concat(added)};
       const t = analyzeTopology(trial,ruleOptions);
       const count = t.nets[0].connectedComponents.length;
@@ -389,13 +459,7 @@ export function planTrackRepairs(model,options = {}) {
       best = {trial,count,addLines,afterLengthMm,candidateIndex:i+1};
     }
     if (!best) { skip(reason); continue; }
-    slices.lines.set(net,best.trial.lines);
-    slices.counts.set(net,best.count);
-    for (const l of best.trial.lines.slice(remaining.length)) index.addLine(l);
-    const {addLines,afterLengthMm,candidateIndex} = best, beforeLengthMm = length(orig);
-    proposals.push({...key,deleteLineIds:primitiveIds,addLines,beforeLengthMm,afterLengthMm,
-      lengthDeltaMm:afterLengthMm-beforeLengthMm,candidateIndex,pourRebuildRecommended:pours.has(layer)});
-    for (const id of primitiveIds) deleted.add(id);
+    accept(best.trial,best.count,orig,best.addLines,best.candidateIndex);
   }
   return {schema:'lceda.repair-plan/v1',documentUuid:model.documentUuid,units:'mm',clearanceMm,chamferMm,
     pourRebuildRecommended:proposals.some(p => p.pourRebuildRecommended),
