@@ -231,3 +231,45 @@ test('save checks active PCB before and after writing', async () => {
   eda.pcb_Document.save = async () => { doc.tabId = 'switched'; };
   await assert.rejects(cli.saveDocument('s','d'),/PCB_CHANGED/);
 });
+
+test('native pour rebuild runs again after track undo or commit rollback', async () => {
+  for (const layer of [1,2]) {
+    const {cli,calls,eda} = trackEditor({layer});
+    const input = {...patch,allowedLayers:[1,2],rebuildPours:true};
+    Object.assign(eda.pcb_Document,{
+      beginCommandGroup:async () => { calls.push(['begin']); return {groupId:'g'}; },
+      commitCommandGroup:async id => calls.push(['commit',id]),
+      rollbackCommandGroup:async id => calls.push(['rollback',id]),
+    });
+    await assert.rejects(cli.applyTrackPatch('s','d',input),/POUR_REBUILD_UNSUPPORTED/);
+    assert.deepEqual(calls,[]);
+    const expected = layer === 1 ? [1] : [1,2];
+    eda.pcb_PrimitivePour = {rebuildCopperRegionsByLayer:async layers => {
+      calls.push(['rebuild',layers]);
+      return [{},{}];
+    }};
+    const result = await cli.applyTrackPatch('s','d',input);
+    assert.deepEqual(result.rebuiltPourLayers,expected);
+    assert.equal(result.rebuiltPouredCount,2);
+    assert.deepEqual(calls.map(c => c[0]),['begin','delete','create','rebuild','commit']);
+    assert.deepEqual(calls.slice(3),[['rebuild',expected],['commit','g']]);
+    calls.length = 0;
+    await assert.rejects(cli.undoTrackPatch('s','d',result),/UNDO_UNSUPPORTED/);
+    assert.deepEqual(calls,[]);
+    eda.pcb_Document.undoLastCommandGroup = async () => calls.push(['undo']);
+    await cli.undoTrackPatch('s','d',result);
+    assert.deepEqual(calls,[['undo'],['rebuild',expected]]);
+    calls.length = 0;
+    eda.pcb_Document.commitCommandGroup = async () => false;
+    await assert.rejects(cli.applyTrackPatch('s','d',input),/COMMAND_GROUP_COMMIT_FAILED/);
+    assert.deepEqual(calls.slice(-3),[['rebuild',expected],['rollback','g'],['rebuild',expected]]);
+    calls.length = 0;
+    delete eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer;
+    await assert.rejects(cli.undoTrackPatch('s','d',result),/UNDO_UNSUPPORTED/);
+    assert.deepEqual(calls,[]);
+    eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer = async () => { throw Error('REBUILD_FAILED'); };
+    await assert.rejects(cli.applyTrackPatch('s','d',{...input,save:true}),/REBUILD_FAILED/);
+    assert.deepEqual(calls.map(c => c[0]),['begin','delete','create','rollback']);
+    assert.deepEqual(calls.at(-1),['rollback','g']);
+  }
+});

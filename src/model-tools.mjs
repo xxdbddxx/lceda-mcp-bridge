@@ -72,16 +72,18 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
     }, false);
   register('pcb_edit_plan_verify','对照改版计划验证新冻结模型，可选复查原生 DRC。仅报告结果，不执行修改或回滚。',
     {planHandle:z.string().uuid(),afterHandle:z.string().uuid(),documentUuid:page.documentUuid,
+      allowPouredLayers:z.array(layer).optional(),
       sessionId:sessionId.optional(),runNativeDrc:z.boolean().default(false)},
     async args => {
       if (!savedPlan || savedPlan.handle !== args.planHandle || savedPlan.plan.documentUuid !== args.documentUuid)
         throw Error('STALE_OR_MISMATCHED_PLAN');
       const {plan,beforeDrc} = savedPlan;
       const afterModel = frozen({handle:args.afterHandle,documentUuid:args.documentUuid});
-      if (!args.runNativeDrc) return verifyEditOutcome(plan,afterModel);
+      const {allowPouredLayers} = args;
+      if (!args.runNativeDrc) return verifyEditOutcome(plan,afterModel,{allowPouredLayers});
       if (!beforeDrc || !args.sessionId) throw Error('DRC_BASELINE_OR_SESSION_REQUIRED');
       const afterDrc = await cli.drc(args.sessionId,args.documentUuid);
-      return verifyEditOutcome(plan,afterModel,{beforeDrc:{total:beforeDrc.total,items:beforeDrc.items},
+      return verifyEditOutcome(plan,afterModel,{allowPouredLayers,beforeDrc:{total:beforeDrc.total,items:beforeDrc.items},
         afterDrc:{total:afterDrc.total,items:afterDrc.items}});
     });
   const analysis = {...page,copperLayerIds:z.array(layer).min(1).optional(),multiLayerId:layer.optional(),
@@ -104,15 +106,15 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
       patch:z.object({deleteLineIds:z.array(z.string().min(1)),addLines:z.array(z.object({
         net:z.string().min(1),layer,start:point,end:point,width:z.number().finite().positive()}).strict())}).strict(),
       apply:z.boolean().default(false),save:z.boolean().default(false),autoRollback:z.boolean().default(true),
-      runNativeDrc:z.boolean().default(false)},
-    async ({planHandle,documentUuid,sessionId,patch,apply,save,autoRollback,runNativeDrc}) => {
+      runNativeDrc:z.boolean().default(false),rebuildPours:z.boolean().default(false)},
+    async ({planHandle,documentUuid,sessionId,patch,apply,save,autoRollback,runNativeDrc,rebuildPours}) => {
       if (!savedPlan || savedPlan.handle !== planHandle || savedPlan.plan.documentUuid !== documentUuid)
         throw Error('STALE_OR_MISMATCHED_PLAN');
       const {plan,beforeDrc} = savedPlan;
-      if (apply !== true) return executeTrackEdit({plan,patch,apply:false});
+      if (apply !== true) return executeTrackEdit({plan,patch,apply:false,rebuildPours});
       if (!sessionId) throw Error('SESSION_REQUIRED_FOR_APPLY');
       let model;
-      const result = await executeTrackEdit({plan,patch,apply,save,autoRollback,runNativeDrc,beforeDrc,
+      const result = await executeTrackEdit({plan,patch,apply,save,autoRollback,runNativeDrc,beforeDrc,rebuildPours,
         readSnapshot:async () => (model = boardModel(await cli.snapshot(sessionId,documentUuid))),
         applyPatch:p => cli.applyTrackPatch(sessionId,documentUuid,p),
         rollbackPatch:r => cli.undoTrackPatch(sessionId,documentUuid,r),

@@ -250,3 +250,25 @@ test('repair tool widens only on request using the configured net width', async 
   const plan = await call('pcb_repair_plan',{...args,repairNeckdowns:true});
   assert.deepEqual(plan.combinedPatch.addLines.map(l => l.width),[1]);
 });
+
+test('track edit and standalone verification expose explicit pour options', async () => {
+  const {raw,cli,call} = setup();
+  raw.board.pours = [{primitiveId:'q',net:'B',layer:1}];
+  raw.board.poured = [];
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  const {planHandle} = await call('pcb_edit_plan_create',{...doc,handle,allowedNets:['A'],backupPath:'b.epro2'});
+  const patch = {deleteLineIds:[],addLines:[{net:'A',layer:1,start:[0,0],end:[5,0],width:0.2}]};
+  const input = {...doc,planHandle,patch,rebuildPours:true};
+  assert.deepEqual((await call('pcb_track_edit_apply',input)).preview.pourRebuildLayers,[1]);
+  cli.applyTrackPatch = async (sid,uuid,p) => {
+    assert.equal(p.rebuildPours,true);
+    raw.board.poured = [{primitiveId:'cu',pourPrimitiveId:'q',layer:1,
+      fills:[{fill:true,lineWidth:0,rings:[['R',0,100,200,100]]}]}];
+    return {rebuiltPourLayers:[1]};
+  };
+  const {status,afterHandle} = await call('pcb_track_edit_apply',{...input,sessionId:'s',apply:true});
+  assert.equal(status,'PASS');
+  const verify = args => call('pcb_edit_plan_verify',{...doc,planHandle,afterHandle,...args});
+  assert.equal((await verify()).verdict,'ROLLBACK_REQUIRED');
+  assert.equal((await verify({allowPouredLayers:[1]})).verdict,'PASS');
+});

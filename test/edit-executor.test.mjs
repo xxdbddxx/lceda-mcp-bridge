@@ -160,3 +160,36 @@ test('autoRollback must be boolean and disabling it leaves rollback pending', as
   assert.equal(result.status,'ROLLBACK_REQUIRED');
   assert.equal(result.saved,false);
 });
+
+test('rebuild opt-in previews borders and verifies original copper after native undo', async () => {
+  const model = {...before,rawMil:{...before.rawMil,pours:[{primitiveId:'q',net:'B',layer:1}]},pouredMil:[]};
+  const plan = createEditPlan(model,{...options,allowedLayers:[1,2]});
+  const pouredMil = [{primitiveId:'cu',pourPrimitiveId:'q',layer:1,
+    fills:[{fill:true,lineWidth:0,rings:[['R',0,100,200,100]]}]}];
+  const input = {plan,patch,rebuildPours:true};
+  await assert.rejects(executeTrackEdit({...input,rebuildPours:1}),/INVALID_EDIT_OPTIONS/);
+  const {preview} = await executeTrackEdit({...input,patch:{...patch,addLines:[{...straight,layer:2}]}});
+  assert.equal(preview.rebuildPours,true);
+  assert.deepEqual(preview.affectedLayers,[1,2]);
+  assert.deepEqual(preview.pourRebuildLayers,[1]);
+  assert.deepEqual((await executeTrackEdit({...input,rebuildPours:false})).preview,
+    (await executeTrackEdit({plan,patch})).preview);
+  for (const status of ['PASS','ROLLED_BACK','DISK_RESTORE_REQUIRED']) {
+    const snapshots = [model,{...model,lines:after.lines,pouredMil},
+      status === 'ROLLED_BACK' ? model : {...model,pouredMil}];
+    const result = await executeTrackEdit({...input,apply:true,runNativeDrc:true,beforeDrc:{total:0},
+      readSnapshot:async () => snapshots.shift(),readDrc:async () => ({total:status === 'PASS' ? 0 : 1}),
+      applyPatch:async p => { assert.equal(p.rebuildPours,true); return {rebuiltPourLayers:[1]}; },
+      rollbackPatch:async r => {
+        assert.deepEqual(r.rebuiltPourLayers,[1]);
+        return {method:'undoLastCommandGroup'};
+      }});
+    assert.equal(result.status,status);
+    if (status === 'ROLLED_BACK') {
+      assert.equal(result.rollbackVerified,true);
+      assert.equal(result.rollbackInfo.method,'undoLastCommandGroup');
+      assert.equal(result.outcome.beforeFingerprint,boardFingerprint(model).value);
+    }
+    if (status === 'DISK_RESTORE_REQUIRED') assert.equal(result.rollbackError,'ROLLBACK_FINGERPRINT_MISMATCH');
+  }
+});

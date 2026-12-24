@@ -22,9 +22,9 @@ function validatePlan(plan) {
 }
 
 export async function executeTrackEdit({plan,patch = {},apply = false,save = false,runNativeDrc = false,
-  autoRollback = true,rollbackPatch,saveDocument,beforeDrc,readSnapshot,applyPatch,readDrc,ruleOptions} = {}) {
+  rebuildPours = false,autoRollback = true,rollbackPatch,saveDocument,beforeDrc,readSnapshot,applyPatch,readDrc,ruleOptions} = {}) {
   const model = validatePlan(plan);
-  if (![apply,save,runNativeDrc,autoRollback].every(v => typeof v === 'boolean')) throw Error('INVALID_EDIT_OPTIONS');
+  if (![apply,save,runNativeDrc,autoRollback,rebuildPours].every(v => typeof v === 'boolean')) throw Error('INVALID_EDIT_OPTIONS');
   const {allowedNets,allowedLayers} = plan.scope;
   const effectiveLayers = allowedLayers ?? model.copperLayerIds ??
     Array.from({length:model.copperLayers},(_,i) => i < 2 ? i+1 : i+13);
@@ -58,6 +58,10 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
   const preview = {deleteCount:deleteLineIds.length,addCount:addLines.length,affectedNets:[...nets].sort(),
     affectedLayers:[...affected].sort((a,b) => a-b),deletedLengthMm,addedLengthMm,
     lengthDeltaMm:addedLengthMm-deletedLengthMm};
+  if (rebuildPours) {
+    preview.rebuildPours = true;
+    preview.pourRebuildLayers = preview.affectedLayers.filter(layer => model.rawMil.pours?.some(p => p.layer === layer));
+  }
   const result = {schema:'lceda.edit-execution/v1',documentUuid:plan.documentUuid,mode:apply ? 'apply' : 'preview',
     status:'BLOCKED',applied:false,blockedReasons,preview,outcome:null};
   if (blockedReasons.length) return result;
@@ -75,10 +79,11 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
   }
   const deferred = typeof saveDocument === 'function';
   const patchResult = await applyPatch({allowedNets,allowedLayers:effectiveLayers,deleteLineIds,addLines,
-    save:deferred ? false : save});
+    save:deferred ? false : save,...(rebuildPours ? {rebuildPours} : {})});
   const after = await readSnapshot();
   const afterDrc = runNativeDrc ? await readDrc() : undefined;
-  const outcome = verifyEditOutcome(plan,after,{...(runNativeDrc ? {beforeDrc,afterDrc} : {}),ruleOptions});
+  const outcome = verifyEditOutcome(plan,after,{...(runNativeDrc ? {beforeDrc,afterDrc} : {}),ruleOptions,
+    ...(rebuildPours ? {allowPouredLayers:preview.affectedLayers} : {})});
   const execution = {...result,status:outcome.verdict,applied:true,patchResult,outcome};
   if (deferred) {
     execution.saved = false;

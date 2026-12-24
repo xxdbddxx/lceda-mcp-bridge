@@ -20,7 +20,7 @@ const patchSchema = z.object({
   deleteLineIds:z.array(z.string().min(1)).default([]),
   addLines:z.array(z.object({net:z.string().min(1),layer:layerId,start:point,end:point,
     width:mm.refine(v => v > 0)}).strict()).default([]),
-  save:z.boolean().default(false),
+  save:z.boolean().default(false),rebuildPours:z.boolean().default(false),
 }).strict();
 
 async function execute(args) {
@@ -71,7 +71,11 @@ async function invokeActive(eda, args) {
       guard(await info());
     }
     const doc = eda.pcb_Document;
-    let groupId;
+    const affectedLayers = [...new Set([...deletedLinesMil,...args.addLines].map(l => l.layer))].sort((a,b) => a-b);
+    if (args.rebuildPours && (typeof eda.pcb_PrimitivePour?.rebuildCopperRegionsByLayer !== 'function' ||
+        ['beginCommandGroup','commitCommandGroup','rollbackCommandGroup'].some(k => typeof doc?.[k] !== 'function')))
+      throw Error('POUR_REBUILD_UNSUPPORTED');
+    let groupId, rebuiltPouredCount;
     if (typeof doc?.beginCommandGroup === 'function') {
       const grp = await doc.beginCommandGroup('pcbilot-track-patch');
       groupId = grp?.groupId;
@@ -89,13 +93,25 @@ async function invokeActive(eda, args) {
         if (!id) throw Error('CREATE_FAILED');
         createdLineIds.push(id);
       }
+      if (args.rebuildPours) {
+        guard(await info());
+        const rebuilt = affectedLayers.length ? await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer(affectedLayers) : [];
+        rebuiltPouredCount = Array.isArray(rebuilt) ? rebuilt.length : 0;
+      }
       if (groupId) {
         guard(await info());
         if (await doc.commitCommandGroup(groupId) === false) throw Error('COMMAND_GROUP_COMMIT_FAILED');
       }
     } catch (err) {
       if (groupId) {
-        try { await doc.rollbackCommandGroup?.(groupId); } catch { /* preserve original failure */ }
+        try {
+          const rolledBack = await doc.rollbackCommandGroup?.(groupId);
+          // Native copper rebuilds are outside the command group's undo history.
+          if (rolledBack !== false && rebuiltPouredCount !== undefined && affectedLayers.length) {
+            guard(await info());
+            await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer(affectedLayers);
+          }
+        } catch { /* preserve original failure */ }
       }
       throw err;
     }
@@ -105,11 +121,15 @@ async function invokeActive(eda, args) {
     }
     guard(await info());
     return {documentUuid:start.uuid,deletedCount:args.deleteLineIds.length,createdLineIds,
-      deletedLinesMil,commandGroupId:groupId ?? null,saved:args.save};
+      deletedLinesMil,commandGroupId:groupId ?? null,saved:args.save,
+      ...(args.rebuildPours ? {rebuiltPourLayers:affectedLayers,rebuiltPouredCount} : {})};
   }
   if (args.mode === 'undoPatch') {
     const {createdLineIds:ids,deletedLinesMil:deleted} = args;
     const native = typeof eda.pcb_Document?.undoLastCommandGroup === 'function';
+    const layers = Array.isArray(args.rebuiltPourLayers) ? args.rebuiltPourLayers : [];
+    if (layers.length && (!native || typeof eda.pcb_PrimitivePour?.rebuildCopperRegionsByLayer !== 'function'))
+      throw Error('UNDO_UNSUPPORTED');
     if (native) {
       if (await eda.pcb_Document.undoLastCommandGroup() === false) throw Error('UNDO_FAILED');
     } else {
@@ -124,6 +144,10 @@ async function invokeActive(eda, args) {
         const line = await lines.create(l.net,l.layer,l.startX,l.startY,l.endX,l.endY,l.lineWidth,false);
         if (!line) throw Error('CREATE_FAILED');
       }
+    }
+    if (layers.length) {
+      guard(await info());
+      await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer(layers);
     }
     guard(await info());
     return {documentUuid:start.uuid,method:native ? 'undoLastCommandGroup' : 'inversePatch'};
@@ -229,7 +253,8 @@ export function officialCli(runCommand = execute) {
     async undoTrackPatch(sessionId,documentUuid,patchResult = {}) {
       id.parse(documentUuid);
       const {createdLineIds,deletedLinesMil} = patchResult;
-      const result = await invoke(sessionId,{documentUuid,mode:'undoPatch',createdLineIds,deletedLinesMil});
+      const result = await invoke(sessionId,{documentUuid,mode:'undoPatch',createdLineIds,deletedLinesMil,
+        rebuiltPourLayers:patchResult.rebuiltPourLayers});
       if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
       return result;
     },

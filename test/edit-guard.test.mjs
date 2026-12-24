@@ -122,3 +122,59 @@ test('DRC regression takes priority over NO_OP', () => {
   assert.equal(result.changed,false);
   assert.equal(result.deltas.drc.delta,1);
 });
+
+test('board fingerprint ignores transient fill IDs but preserves copper geometry and ownership', () => {
+  const m = board();
+  const fill = {id:'old',fill:true,lineWidth:0,rings:[['R',0,100,200,100]]};
+  m.pouredMil = [{primitiveId:'cu1',pourPrimitiveId:'q1',layer:1,fills:[fill]}];
+  const original = boardFingerprint(m).value;
+  fill.id = 'new';
+  assert.equal(boardFingerprint(m).value,original);
+  for (const change of [
+    p => { p.fills[0].rings[0][3]++; },
+    p => { p.fills[0].lineWidth++; },
+    p => { p.fills[0].fill = false; },
+    p => { p.pourPrimitiveId = 'q2'; },
+    p => { p.primitiveId = 'cu2'; },
+    p => { p.layer = 2; },
+  ]) {
+    const next = structuredClone(m);
+    change(next.pouredMil[0]);
+    assert.notEqual(boardFingerprint(next).value,original);
+  }
+});
+
+test('only declared fills on permitted layers may change and GND must stay connected', () => {
+  const m = board();
+  m.nets.push('GND');
+  for (const x of [25,175]) m.pads.push({...m.pads[0],id:'g'+x,componentId:null,net:'GND',x:x*0.0254,y:1.27});
+  const fill = (x,width) => ({fill:true,lineWidth:0,rings:[['R',x,100,width,100]]});
+  m.rawMil.pours = [1,2].map(layer => ({primitiveId:'q'+layer,layer,net:layer === 1 ? 'GND' : 'B'}));
+  m.pouredMil = [1,2].map(layer => ({primitiveId:'cu'+layer,layer,pourPrimitiveId:'q'+layer,fills:[fill(0,200)]}));
+  const plan = createEditPlan(m,options);
+  const verify = (model,allowPouredLayers = [1]) => verifyEditOutcome(plan,model,{allowPouredLayers});
+  const unexpected = 'UNEXPECTED_COMPONENT_OR_PAD_CHANGE';
+  m.pouredMil[1].fills[0].id = 'refreshed';
+  assert.equal(verify(m).verdict,'NO_OP');
+  m.pouredMil[0].fills = [fill(0,210)];
+  rollback(verifyEditOutcome(plan,m),unexpected);
+  rollback(verify(m,[]),unexpected);
+  assert.equal(verify(m).verdict,'PASS');
+  rollback(verify(m,[1,2]),'OUT_OF_SCOPE_LAYER_CHANGE');
+  for (const invalid of [null,1,[0],[1.5],Array(1)]) assert.throws(() => verify(m,invalid),/INVALID_DRC_INPUT/);
+  for (const change of [
+    b => { b.pouredMil[1].fills = [fill(0,210)]; },
+    b => { b.pouredMil[0].pourPrimitiveId = 'unknown'; },
+    b => { b.pouredMil[0].pourPrimitiveId = 'q2'; },
+    b => { b.rawMil.pours[0].polygon = [1,2]; },
+    b => { delete b.pouredMil; },
+  ]) {
+    const b = structuredClone(m);
+    change(b);
+    rollback(verify(b),unexpected);
+  }
+  m.pouredMil[0].fills = [fill(0,90),{...fill(110,90),id:'east'}];
+  const outcome = verify(m);
+  rollback(outcome,'TOPOLOGY_REGRESSION');
+  assert.deepEqual(outcome.violations.find(v => v.code === 'TOPOLOGY_REGRESSION').detail.lost,['GND']);
+});

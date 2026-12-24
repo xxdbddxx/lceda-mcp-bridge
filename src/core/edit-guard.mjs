@@ -10,11 +10,13 @@ const layers = m => m.copperLayerIds == null ? null : numeric(m.copperLayerIds);
 const stable = value => JSON.stringify(value,(_,v) => plain(v)
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v);
 const rows = items => items.map(stable).sort();
+const pouredRow = p => ({...p,fills:Array.isArray(p.fills)
+  ? rows(p.fills.map(({fill,lineWidth,rings}) => ({fill,lineWidth,rings}))) : p.fills});
 
 // Sort primitive collections only. Polygon vertices and shape parameters are ordered.
 function fixed(m) {
   return {components:rows(m.components.map(c => ({...c,padIds:c.padIds?.toSorted()}))),pads:rows(m.pads),
-    pouredMil:m.pouredMil ? rows(m.pouredMil) : null,
+    pouredMil:m.pouredMil ? rows(m.pouredMil.map(pouredRow)) : null,
     rawMil:Object.fromEntries(Object.entries(m.rawMil).map(([k,v]) => [k,Array.isArray(v) ? rows(v) : v]))};
 }
 
@@ -107,7 +109,9 @@ export function verifyEditOutcome(plan,afterModel,options = {}) {
   if (plan?.schema !== 'lceda.edit-plan/v1') throw Error('INVALID_EDIT_PLAN');
   if (afterModel?.schema !== 'lceda.board/v1') throw Error('INVALID_BOARD_MODEL');
   if (!plain(options)) throw Error('INVALID_DRC_INPUT');
-  const {beforeDrc,afterDrc,ruleOptions} = options;
+  const {beforeDrc,afterDrc,ruleOptions,allowPouredLayers = []} = options;
+  if (!Array.isArray(allowPouredLayers) || ![...allowPouredLayers].every(n => Number.isInteger(n) && n > 0))
+    throw Error('INVALID_DRC_INPUT');
   if ((beforeDrc !== undefined || afterDrc !== undefined) && !(drc(beforeDrc) && drc(afterDrc)))
     throw Error('INVALID_DRC_INPUT');
   const {baseline,documentUuid,beforeFingerprint,scope} = plan;
@@ -117,8 +121,21 @@ export function verifyEditOutcome(plan,afterModel,options = {}) {
   if (afterModel.documentUuid !== documentUuid) report('DOCUMENT_MISMATCH',afterModel.documentUuid);
   if (before.copperLayers !== afterModel.copperLayers || stable(layers(before)) !== stable(layers(afterModel)))
     report('COPPER_LAYERS_CHANGED',{count:afterModel.copperLayers,ids:layers(afterModel)});
+  const allowSet = new Set(allowPouredLayers);
+  if (scope.allowedLayers) {
+    const outside = [...allowSet].filter(layer => !scope.allowedLayers.includes(layer));
+    if (outside.length) report('OUT_OF_SCOPE_LAYER_CHANGE',outside);
+  }
   const a = fixed(before), b = fixed(afterModel);
-  const fields = Object.keys(a).filter(k => stable(a[k]) !== stable(b[k]));
+  const fields = Object.keys(a).filter(k => {
+    if (k !== 'pouredMil' || !allowSet.size) return stable(a[k]) !== stable(b[k]);
+    const old = before.pouredMil, next = afterModel.pouredMil;
+    if (!Array.isArray(old) || !Array.isArray(next)) return Array.isArray(old) !== Array.isArray(next);
+    const untouched = p => !allowSet.has(p.layer);
+    return stable(rows(old.filter(untouched).map(pouredRow))) !== stable(rows(next.filter(untouched).map(pouredRow))) ||
+      next.some(p => allowSet.has(p.layer) && (!name(p.pourPrimitiveId) ||
+        !before.rawMil.pours.some(q => q.layer === p.layer && q.primitiveId === p.pourPrimitiveId)));
+  });
   if (fields.length) report('UNEXPECTED_COMPONENT_OR_PAD_CHANGE',fields);
   const delta = changes(before,afterModel);
   function check(code,predicate) {
