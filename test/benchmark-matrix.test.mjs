@@ -16,6 +16,22 @@ test('default matrix needs no EDA and live metrics render only when supplied',as
   assert.equal(Object.hasOwn(report,'live'),false);
   const offline = formatMarkdownReport(report);
   assert.doesNotMatch(offline,/Hardware-in-the-Loop/);
+  const {viaAndLayerJump:v,physicsAudit:p,silkscreenAdjacency:s} = report.v1Capabilities;
+  assert.equal(v.viaInPadBefore,1);
+  assert.equal(v.viaInPadAfter,0);
+  assert.ok(v.layerJumpViasAdded >= 2);
+  assert.equal(v.styleAfter,0);
+  assert.equal(v.connectivityPreserved,true);
+  assert.equal(p.impedanceStatus,'OK');
+  assert.ok(p.singleEndedCount >= 1);
+  assert.ok(p.differentialPairsMatched >= 1);
+  assert.ok(p.splitPlaneFindings >= 1);
+  assert.ok(p.decouplingFindings >= 1);
+  assert.ok(s.findingsBefore >= 3);
+  assert.equal(s.findingsAfter,0);
+  assert.ok(s.repositionedCount >= 1);
+  assert.match(offline,/## 1\.0\.0 Capabilities/);
+  for (const name of Object.keys(report.v1Capabilities)) assert.ok(offline.includes('| '+name+' |'));
   const live = {
     baseline:{coverageComplete:true,unknownReasons:[],pouredCount:2,thermalSpokeCount:7,drcTotal:3,
       snapshotMs:10,drcMs:20,totalMs:35},
@@ -30,6 +46,13 @@ test('default matrix needs no EDA and live metrics render only when supplied',as
     'repairAndRebuild | 40.000 | Δ -1 | PASS','rebuilt layers: 1','style violations: 0',
     'drcRollback | 50.000 | Δ 2 | ROLLED_BACK','verified: true, saved: false, disk untouched: true'])
     assert.ok(md.includes(value),value);
+  assert.doesNotMatch(md,/viaAndSilkscreen|undefined/);
+  Object.assign(live.baseline,{stackupValid:true,defaultClearanceMm:.127,silkscreenCount:12});
+  live.viaAndSilkscreen = {status:'PASS',createdViaIds:['v'],rebuiltPourLayers:[1,2],drcDelta:0,
+    silkscreenStatus:'PASS',silkscreenDrcDelta:-1,totalMs:45};
+  const extended = formatMarkdownReport({...report,live});
+  assert.match(extended,/stackup valid: true, default clearance: 0\.127 mm, silkscreen: 12/);
+  assert.match(extended,/viaAndSilkscreen \| 45\.000 \| Δ 0 \| PASS, vias: 1, rebuilt layers: 1, 2, silkscreen: PASS, DRC Δ -1/);
 });
 
 test('public matrix distinguishes preflight, recovery and baseline edits without leaving copies',async t => {

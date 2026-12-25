@@ -10,6 +10,8 @@ import { createBackupCopy,hashDirectory,restoreBackupCopy } from './core/backup.
 import { boardModel } from './core/board.mjs';
 import { createEditPlan } from './core/edit-guard.mjs';
 import { executeTrackEdit } from './core/edit-executor.mjs';
+import { analyzePhysics } from './core/physics.mjs';
+import { auditSilkscreen,executeSilkscreenEdit,planSilkscreenPlacement } from './core/silkscreen.mjs';
 import { planTrackRepairs } from './core/repair.mjs';
 import { evaluateRules } from './core/rules.mjs';
 import { analyzeTopology } from './core/topology.mjs';
@@ -223,6 +225,94 @@ async function denseBenchmark() {
     remainingManufacturing:final.summary.byCategory.manufacturing};
 }
 
+async function viaAndLayerJump() {
+  const model = fixture({points:[[0,0],[6,2]]});
+  model.nets.push('SMD');
+  const pad = (id,net,x,y,w,h) => ({...model.pads[0],id,net,x,y,shapeRawMil:['RECT',w,h]});
+  model.pads.push(pad('wall','B',3,1,30,800),pad('land','SMD',10,1,40,40));
+  model.rawMil.polylines.push({primitiveId:'edge',layer:11,path:['R',-100,200,600,300]});
+  model.vias.push({id:'old',net:'SMD',x:10,y:1,diameter:.6,drill:.3,viaType:0,blindRule:null,locked:false});
+  for (const layer of [1,2]) model.lines.push({...model.lines[0],id:'s'+layer,net:'SMD',layer,
+    start:[10,1],end:[10,layer === 1 ? 3 : -1]});
+  const allowedNets = ['A','SMD'];
+  const plan = createEditPlan(model,{allowedNets,allowedLayers:[1,2],allowViaChanges:true,requireBackup:false});
+  const {combinedPatch:patch} = planTrackRepairs(model,{allowLayerJump:true,relocateViaInPad:true});
+  let after = model;
+  const result = await executeTrackEdit({plan,patch,apply:true,readSnapshot:async () => after,
+    applyPatch:async ({deleteLineIds,addLines,deleteViaIds,addVias}) => {
+      after = {...model,lines:model.lines.filter(l => !deleteLineIds.includes(l.id))
+        .concat(addLines.map((l,i) => ({...l,id:'line'+i,locked:false}))),
+        vias:model.vias.filter(v => !deleteViaIds.includes(v.id))
+          .concat(addVias.map((v,i) => ({...v,id:'via'+i,blindRule:null,locked:false})))};
+    }});
+  assert.equal(result.status,'PASS');
+  const final = evaluateRules(after).summary;
+  const viaInPadBefore = evaluateRules(model).summary.byRule.VIA_IN_SMD_PAD;
+  const viaInPadAfter = final.byRule.VIA_IN_SMD_PAD ?? 0, styleAfter = final.byCategory.style;
+  const layerJumpViasAdded = after.vias.filter(v => v.net === 'A').length;
+  const connectivityPreserved = [model,after].every(m => {
+    const {nets} = analyzeTopology(m);
+    return allowedNets.every(name => nets.some(n => n.name === name && n.status === 'connected'));
+  });
+  assert.equal(viaInPadBefore,1);
+  assert.equal(viaInPadAfter,0);
+  assert.ok(after.vias.some(v => v.net === 'SMD' && v.id !== 'old'));
+  assert.ok(layerJumpViasAdded >= 2 && after.lines.some(l => l.net === 'A' && l.layer === 2));
+  assert.equal(styleAfter,0);
+  assert.equal(connectivityPreserved,true);
+  return {viaInPadBefore,viaInPadAfter,layerJumpViasAdded,styleAfter,connectivityPreserved};
+}
+
+function physicsAudit() {
+  const copperLayerIds = [1,15,16,2];
+  const layers = copperLayerIds.flatMap((layerId,i) => [
+    ...(i ? [{kind:'dielectric',layerId:100+i,zIndex:2*i-1,thicknessMm:.2,permittivity:4.5}] : []),
+    {kind:'copper',layerId,zIndex:2*i,thicknessMm:.035}]);
+  const lines = ['P','N','INNER'].map((net,i) => ({id:net,net,layer:i === 2 ? 16 : 1,
+    width:.35,start:[0,i*.7],end:[10,i*.7]}));
+  const rings = [[-1,-2,11,-2,11,2,-1,2],[4,-1,4,1,6,1,6,-1]].map(r => r.map(n => n/.0254));
+  const components = ['U1','C1'].map(id => ({id,designator:id,padIds:[id+'p',id+'g']}));
+  components[0].padIds.push('U1a','U1b');
+  const pads = components.flatMap(({id,padIds},i) => padIds.map((p,j) =>
+    ({id:p,componentId:id,net:['VCC','GND','IO1','IO2'][j],layer:1,x:15*i,y:4+j})));
+  const model = {schema:'lceda.board/v1',copperLayers:4,copperLayerIds,stackup:{layers},lines,components,pads,vias:[],
+    rawMil:{pours:[{primitiveId:'plane',net:'GND',layer:15}]},
+    pouredMil:[{pourPrimitiveId:'plane',layer:15,fills:[{fill:true,rings}]}]};
+  const {impedanceStatus,singleEnded,differentialPairs,findings} = analyzePhysics(model,{
+    differentialPairs:[{posNet:'P',negNet:'N',targetOhms:90}],powerNets:['VCC']});
+  const singleEndedCount = singleEnded.length, differentialPairsMatched = differentialPairs.length;
+  const splitPlaneFindings = findings.filter(f => f.subtype === 'SPLIT_PLANE_CROSSING').length;
+  const decouplingFindings = findings.filter(f => f.ruleId === 'DECOUPLING_LOOP_EXCESS' && f.nearestCapacitor === 'C1').length;
+  assert.equal(impedanceStatus,'OK');
+  for (const kind of ['microstrip','stripline']) assert.ok(singleEnded.some(z => z.model === kind));
+  assert.ok(differentialPairsMatched >= 1 && Math.abs(differentialPairs[0].zDiffOhms-90) < 5);
+  assert.ok(splitPlaneFindings >= 1 && decouplingFindings >= 1);
+  return {impedanceStatus,singleEndedCount,differentialPairsMatched,splitPlaneFindings,decouplingFindings};
+}
+
+function silkscreenAdjacency() {
+  const model = fixture({});
+  model.lines = [];
+  model.components = Array.from({length:6},(_,i) => ({id:'c'+i,designator:(i < 3 ? 'R' : 'C')+(i%3+1),
+    layer:1,x:2+i%3*2.6,y:2+Math.floor(i/3)*2}));
+  model.pads = model.components.flatMap(c => [-1,1].map(sign => ({id:c.id+sign,layer:1,componentId:c.id,
+    x:c.x+sign*.5,y:c.y,rotationDeg:0,shapeRawMil:['RECT',20,24]})));
+  model.rawMil.polylines.push({layer:11,path:['R',0,250,370,250]});
+  model.silkscreen = model.components.map(({id,designator},i) => ({id:'a'+i,componentId:id,text:designator,
+    key:'Designator',layer:3,visible:true,x:2.5,y:2,fontSizeMm:.5,lineWidthMm:.08,rotationDeg:0,
+    alignMode:5,mirror:false,locked:false}));
+  const {auditBefore,patch} = planSilkscreenPlacement(model);
+  for (const rule of ['ON_PAD','TEXT_OVERLAP','DESIGNATOR_AMBIGUOUS'])
+    assert.ok(auditBefore.violations.some(v => v.ruleId === 'SILKSCREEN_'+rule));
+  const findingsBefore = auditBefore.violations.length, repositionedCount = patch.updates.length;
+  for (const {id,x,y,rotation,alignMode} of patch.updates)
+    Object.assign(model.silkscreen.find(a => a.id === id),{x,y,rotationDeg:rotation,alignMode});
+  const findingsAfter = auditSilkscreen(model).violations.length;
+  assert.ok(findingsBefore >= 3 && repositionedCount >= 1);
+  assert.equal(findingsAfter,0);
+  return {findingsBefore,findingsAfter,repositionedCount};
+}
+
 function synthetic(count) {
   const nets = [], components = [];
   const board = {rawUnits:'mil',copperLayers:2,lines:[],pads:[],vias:[],arcs:[],polylines:[],pours:[],fills:[],regions:[]};
@@ -310,7 +400,12 @@ async function liveScenarios(cli,sid,root,projectDir) {
   assert.ok(pouredCount > 0);
   const thermalSpokeCount = model.pouredMil.flatMap(p => p.fills).filter(f => f.fill === false && f.lineWidth > 0).length;
   assert.ok(thermalSpokeCount > 0);
-  const baseline = {coverageComplete,unknownReasons,pouredCount,thermalSpokeCount,findings:rules.findings.length,
+  const {stackupValid} = analyzePhysics(model);
+  const {defaultClearanceMm} = model.designRules;
+  const silkscreenCount = model.silkscreen.length;
+  assert.equal(stackupValid,true);
+  assert.ok(defaultClearanceMm > 0 && silkscreenCount > 0);
+  const baseline = {stackupValid,defaultClearanceMm,silkscreenCount,coverageComplete,unknownReasons,pouredCount,thermalSpokeCount,findings:rules.findings.length,
     drcTotal,snapshotMs,drcMs,totalMs:performance.now()-start};
 
   const targetNet = model.nets.find(n => n.trim() && n !== 'GND' && !model.undeclaredNets.includes(n));
@@ -323,7 +418,8 @@ async function liveScenarios(cli,sid,root,projectDir) {
 
   const repairStart = performance.now();
   // Keep both dangling endpoints unchanged when the planner straightens the U.
-  const u = [[460,480],[460,540],[540,540],[540,480]].map(point => point.map(v => v*.0254));
+  // Leave 23 mil between the straightened 10 mil trace and the later 24 mil GND via.
+  const u = [[460,460],[460,540],[540,540],[540,460]].map(point => point.map(v => v*.0254));
   await applyPatch({...scope,addLines:tracks(u),rebuildPours:true,save:true});
   const backup = await createBackupCopy(projectDir,join(root,'backup'));
   const beforeModel = await readSnapshot(), beforeDrc = await readDrc();
@@ -344,6 +440,44 @@ async function liveScenarios(cli,sid,root,projectDir) {
     drcDelta:fixed.outcome.deltas.drc.delta,styleViolations,coverageComplete:afterTopology.coverage.complete,
     totalMs:performance.now()-repairStart};
 
+  const viaStart = performance.now();
+  const viaBackup = await createBackupCopy(projectDir,join(root,'via-backup'));
+  const viaPlan = createEditPlan(after,{...viaBackup,allowedNets:['GND'],allowedLayers:[1,2],allowViaChanges:true});
+  const via = {net:'GND',x:500*.0254,y:500*.0254,drill:12*.0254,diameter:24*.0254,viaType:0};
+  const added = await execute(viaPlan,{addVias:[via]},await readDrc());
+  assert.equal(added.status,'PASS');
+  assert.equal(added.saved,true);
+  const {createdViaIds,rebuiltPourLayers:viaLayers} = added.patchResult;
+  const viaDelta = added.outcome.deltas.drc.delta;
+  assert.equal(createdViaIds.length,1);
+  assert.ok(viaLayers.includes(1) && viaLayers.includes(2) && viaDelta <= 0);
+
+  const silkModel = await readSnapshot();
+  const actual = silkModel.vias.find(v => v.id === createdViaIds[0]);
+  assert.equal(actual?.net,via.net);
+  for (const key of ['x','y','drill','diameter']) assert.ok(Math.abs(actual[key]-via[key]) < 1e-6,key);
+  const label = silkModel.silkscreen.find(a => a.key === 'Designator' && a.visible && !a.locked);
+  assert.ok(label);
+  const {id,y,rotationDeg:rotation} = label, x = label.x+.0254;
+  const silkPlan = {documentUuid:pcb,proposals:[{id,after:{...label,x}}],
+    patch:{allowedAttributeIds:[id],updates:[{id,x,y,rotation}]}};
+  const silkBefore = await readDrc();
+  let silkscreenDrcDelta;
+  const undo = result => cli.undoSilkscreenPatch(sid,pcb,result);
+  const silk = await executeSilkscreenEdit({model:silkModel,plan:silkPlan,apply:true,readSnapshot,
+    applyPatch:p => cli.applySilkscreenPatch(sid,pcb,p),rollbackPatch:undo,
+    runNativeDrc:true,beforeDrc:silkBefore,readDrc:async () => {
+      const drc = await readDrc();
+      silkscreenDrcDelta = drc.total-silkBefore.total;
+      return drc;
+    }});
+  assert.equal(silk.status,'PASS',silk.error);
+  assert.ok(silkscreenDrcDelta <= 0);
+  await undo(silk.patchResult);
+  assert.deepEqual((await readSnapshot()).silkscreen,silkModel.silkscreen);
+  const viaAndSilkscreen = {status:added.status,createdViaIds,rebuiltPourLayers:viaLayers,drcDelta:viaDelta,
+    silkscreenStatus:silk.status,silkscreenDrcDelta,totalMs:performance.now()-viaStart};
+
   const rollbackStart = performance.now();
   const savedModel = await readSnapshot(), savedDrc = await readDrc();
   const {manifestSha256:beforeDisk} = await hashDirectory(projectDir);
@@ -362,11 +496,12 @@ async function liveScenarios(cli,sid,root,projectDir) {
   assert.equal(diskUntouched,true);
   const drcRollback = {status,rolledBack,rollbackVerified,saved,diskUntouched,
     drcDelta:result.outcome.deltas.drc.delta,totalMs:performance.now()-rollbackStart};
-  return {baseline,repairAndRebuild,drcRollback};
+  return {baseline,repairAndRebuild,viaAndSilkscreen,drcRollback};
 }
 
 async function liveTempRoot(options) {
-  const parent = await realpath(options.tempRoot ?? tmpdir());
+  const parent = await realpath(tmpdir());
+  if (options.tempRoot != null) assert.equal(relative(parent,await realpath(options.tempRoot)),'','UNSAFE_TEMP_ROOT');
   const rel = relative(await realpath(sample),parent);
   assert.ok(rel === '..' || rel.startsWith('..'+sep) || isAbsolute(rel),'UNSAFE_TEMP_ROOT');
   return parent;
@@ -374,6 +509,7 @@ async function liveTempRoot(options) {
 
 export async function runLiveBenchmark(options = {}) {
   const source = await hashDirectory(sample);
+  assert.equal(source.fileCount,Object.keys(pinned).length,'UNEXPECTED_SAMPLE_FILES');
   for (const [path,hash] of Object.entries(pinned))
     assert.equal(source.files.find(f => f.path === path)?.sha256.toUpperCase(),hash,path);
   const root = await mkdtemp(join(await liveTempRoot(options),'pcbilot-live-'));
@@ -415,13 +551,14 @@ export async function runBenchmarkMatrix(options = {}) {
   try {
     for (const mode of ['raw-cli','diff-only','pcbilot-guarded']) comparison.push(await compare(root,mode));
   } finally { await rm(root,{recursive:true,force:true}); }
-  const report = {comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
+  const v1Capabilities = {viaAndLayerJump:await viaAndLayerJump(),physicsAudit:physicsAudit(),silkscreenAdjacency:silkscreenAdjacency()};
+  const report = {v1Capabilities,comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
     chunkingPolicy:'Recommend chunking at >= 32 MiB of serialized model JSON. Local CPU and heap measurements exclude CLI transport.'};
   if (options.live === true) report.live = await runLiveBenchmark(options);
   return report;
 }
 
-export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy,live}) {
+export function formatMarkdownReport({comparison,denseBoard,v1Capabilities,scale,chunkingPolicy,live}) {
   const row = (...cells) => '| '+cells.join(' | ')+' |';
   const ms = n => n.toFixed(3);
   const lines = ['# PCBilot benchmark matrix','',
@@ -452,14 +589,21 @@ export function formatMarkdownReport({comparison,denseBoard,scale,chunkingPolicy
     ...scale.map(s => row(s.components,s.pads,s.nets,s.lines,s.vias,s.findings,s.proposals,
       ...[s.boardModelMs,s.analyzeTopologyMs,s.evaluateRulesMs,s.planTrackRepairsMs,s.totalMs].map(ms),
       s.heapDeltaBytes,s.serializedModelBytes,s.withinCliBufferLimit,s.recommendChunking)),'',chunkingPolicy];
+  if (v1Capabilities) lines.push('','## 1.0.0 Capabilities','',row('Scenario','Measurements'),'|---|---|',
+    ...Object.entries(v1Capabilities).map(([name,data]) => row(name,
+      Object.entries(data).map(([key,value]) => key+': '+value).join(', '))));
   if (live) {
-    const {baseline:b,repairAndRebuild:r,drcRollback:u} = live;
+    const {baseline:b,repairAndRebuild:r,viaAndSilkscreen:v,drcRollback:u} = live;
     lines.push('','## Live Hardware-in-the-Loop','',
       row('Scenario','Total ms','Native DRC','Measurements'),'|---|---:|---|---|',
       row('baseline',ms(b.totalMs),'Total '+b.drcTotal,
-        `Coverage complete: ${b.coverageComplete}, unknown: ${JSON.stringify(b.unknownReasons)}, pours: ${b.pouredCount}, thermal spokes: ${b.thermalSpokeCount}, snapshot: ${ms(b.snapshotMs)} ms, DRC: ${ms(b.drcMs)} ms`),
+        `Coverage complete: ${b.coverageComplete}, unknown: ${JSON.stringify(b.unknownReasons)}, pours: ${b.pouredCount}, thermal spokes: ${b.thermalSpokeCount}, snapshot: ${ms(b.snapshotMs)} ms, DRC: ${ms(b.drcMs)} ms`+
+        (v ? `, stackup valid: ${b.stackupValid}, default clearance: ${b.defaultClearanceMm} mm, silkscreen: ${b.silkscreenCount}` : '')),
       row('repairAndRebuild',ms(r.totalMs),'Δ '+r.drcDelta,
         `${r.status}, saved: ${r.saved}, rebuilt layers: ${r.rebuiltPourLayers.join(', ')}, style violations: ${r.styleViolations}, coverage complete: ${r.coverageComplete}`),
+      ...(v ? [row('viaAndSilkscreen',ms(v.totalMs),'Δ '+v.drcDelta,
+        v.status+', vias: '+v.createdViaIds.length+', rebuilt layers: '+v.rebuiltPourLayers.join(', ')+
+        ', silkscreen: '+v.silkscreenStatus+', DRC Δ '+v.silkscreenDrcDelta)] : []),
       row('drcRollback',ms(u.totalMs),'Δ '+u.drcDelta,
         `${u.status}, rolled back: ${u.rolledBack}, verified: ${u.rollbackVerified}, saved: ${u.saved}, disk untouched: ${u.diskUntouched}`));
   }

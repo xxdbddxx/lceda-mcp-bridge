@@ -1,6 +1,11 @@
-# PCB 模型与受控改线 0.9.0
+# PCB 模型与受控改线 1.0.0
 
-使用 Node.js 24.14。`node src/mcp.mjs --mode cli` 只注册 10 个核心工具，`source: "bridge"` 返回 `BRIDGE_DISABLED_IN_CLI_MODE`。默认 `all` 注册 38 个工具。`--mode` 优先于 `LCEDA_MCP_MODE`。
+使用 Node.js 24.14。`--mode` 优先于 `LCEDA_MCP_MODE`。
+
+| 启动方式 | 工具范围 |
+|---|---|
+| `node src/mcp.mjs --mode cli` | 13 个核心工具，新增 `pcb_model_physics`、`pcb_silkscreen_plan` 和 `pcb_silkscreen_apply`。`source: "bridge"` 返回 `BRIDGE_DISABLED_IN_CLI_MODE` |
+| `node src/mcp.mjs --mode all`（默认） | 41 个工具，含核心工具、26 个旧桥接工具和 2 个旧版审查工具 |
 
 ## 快速验证
 
@@ -69,9 +74,30 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 | lines | 直线段，保留原层号、网络、锁定、宽度及起止点。未按铜层过滤 |
 | vias | 通孔等 via 图元，含外径、孔径、viaType 和盲孔规则名。无网孔不自动归类为信号过孔 |
 | nets、undeclaredNets | 声明及观察到的非空网名并集，后者列出仅在图元中发现的名字 |
+| stackup、designRules | 物理叠层、默认净距与孔径、网络规则和盲埋孔跨度等，按来源提供 |
+| silkscreen | 原生属性 ID、所属器件、文字、可见性、锁定状态和文字几何 |
 | rawMil | arcs、polylines、pours、fills、regions 的原生记录。页接口直接按这五个名称查询 |
 
-长度默认 mm，旋转单位为度，保留原坐标轴。1 mil = 0.0254 mm。shapeRawMil、holeRawMil 和 rawMil 中的几何沿用原生 mil，分页时以 sectionUnits 为准。模型保留 ID 并排序，重复 ID、悬空焊盘引用、缺失集合及不支持的输入会报错。采集是多次查询，不能检测同一文档内所有并发修改。记录没有物理叠层、完整异形焊盘、封装障碍等全部信息，不能据此直接判断连通、阻抗、载流或可制造性。
+长度默认 mm，旋转单位为度，保留原坐标轴。1 mil = 0.0254 mm。shapeRawMil、holeRawMil 和 rawMil 中的几何沿用原生 mil，分页时以 sectionUnits 为准。模型保留 ID 并排序，重复 ID、悬空焊盘引用、缺失集合及不支持的输入会报错。采集是多次查询，不能检测同一文档内所有并发修改。旧快照可能缺少叠层、规则或属性。异形焊盘和封装障碍的覆盖范围仍需复核。
+
+官方 CLI 通过 `PCB_Layer.getStackup`、`PCB_Drc.getCurrentRuleConfiguration`、`getNetRules` 和 `getNetByNetRules` 采集原生叠层与板级规则。在线采集与离线 `.epcb2` 记录统一归一化到毫米模型。盲埋孔按 `designRules.blindViaSpans` 和物理层序精确连接起止层及中间铜层，跨度未知时报告覆盖缺口。
+
+## 物理核查与丝印
+
+`pcb_model_physics` 接受采集句柄和文档 UUID，可传 `differentialPairs: [{posNet:"D+",negNet:"D-",targetOhms:90}]` 指定边缘耦合差分对。命令行使用默认参数。
+
+~~~sh
+node src/inspect.mjs physics SESSION_ID PCB_UUID
+node src/inspect.mjs physics SNAPSHOT.json
+~~~
+
+- 按网络、层估算微带和带状线单端阻抗，匹配平行重叠线段估算差分阻抗。按最窄线宽和铜厚做 IPC-2221 保守载流估算，默认温升 10 °C。叠层不全时返回 `STACKUP_INCOMPLETE`，单端、差分和载流结果均为空。闭式工程估算不能替代电磁场仿真或制程实测。
+- 按信号线与相邻参考层实心覆铜边界的解析交点计算最长无覆盖段，默认超过 1 mm 报跨分割。换层处检查 2.5 mm 内的参考网回流孔。缺少参考铜数据时，零命中不能证明回流连续。
+- 对至少四个焊盘的器件，按供电和参考网匹配本地两脚电容。以供电脚到电容、跨电容和返回地脚的几何距离之和筛查去耦回路，默认上限 8 mm。可用 `powerNets` 指定待查电源网。
+
+`pcb_silkscreen_plan` 核查全板可见 `Designator` 的压焊盘、压钻孔、文字重叠、越板框和归属歧义。重排优先紧邻所属器件，避让障碍，锁定、无归属或无安全位置的属性保留。将返回的 `planHandle` 和 `documentUuid` 交给 `pcb_silkscreen_apply` 预览。写入需 `apply: true` 和 `sessionId`，可开启原生 DRC 和复验后保存，回读不符时默认尝试撤销。
+
+核心工具对器件本体布局（Component placement）只读，不自动移动器件坐标，不依赖仅私有化构建可用的 `PCB_Dfm`。
 
 ## 兼容性与诊断
 
@@ -103,7 +129,9 @@ offline 接受 snapshot 输出的采集包。model 输出归一化模型。旧 r
 
 ## 受控局部改线
 
-1. `pcb_repair_plan` 对长斜线、阶梯与绕行生成 `combinedPatch`，默认在保持连通的前提下择优剪除 `SAME_NET_REDUNDANT_LOOP` 冗余边。仍需复核功率并联用途。可选 `repairNeckdowns: true` 对 `EXCESSIVE_NECKDOWN_LENGTH` 尝试原位加宽，仅接受通过全板净距校验的候选。默认净距 0.2、切角 0.3。简单候选受阻时尝试单调 Z 和受界正交 A*，再检查 45° 切角。规则查询参数不会自动传递给后续工具。
+规划器可选 `relocateViaInPad: true` 外移普通盘中孔并补接原线路，或 `allowLayerJump: true` 在双层板单层受阻时换层绕障，优先复用同网通孔。两项默认关闭。含 `deleteViaIds` 或 `addVias` 实际变更的补丁须在 `pcb_edit_plan_create` 显式设置 `allowViaChanges: true`，线与通孔在同一命令组原子提交。过孔影响跨层，启用重建时应将两面铜层都纳入授权范围。
+
+1. `pcb_repair_plan` 对长斜线、阶梯与绕行生成 `combinedPatch`，默认在保持连通的前提下择优剪除 `SAME_NET_REDUNDANT_LOOP` 冗余边。仍需复核功率并联用途。可选 `repairNeckdowns: true` 对 `EXCESSIVE_NECKDOWN_LENGTH` 尝试原位加宽，仅接受通过全板净距校验的候选。未指定净距参数时优先采用板级默认净距，缺失时回退到 0.2，默认切角 0.3。简单候选受阻时尝试单调 Z 和受界正交 A*，再检查 45° 切角。规则查询参数不会自动传递给后续工具。
 2. 将补丁作为 `patch`，连同 `planHandle` 和 `documentUuid` 传给 `pcb_track_edit_apply`。默认 `apply=false` 仅预览。写入须指定 `apply=true` 与 `sessionId`。执行器校验网络、层、锁定状态和基线指纹。需要原生 DRC 时先建立 DRC 基线，执行时指定 `runNativeDrc=true`。
 3. `pcb_track_edit_apply` 默认不重建覆铜。启用 `rebuildPours: true` 时，在 `beginCommandGroup` 与提交之间调用 `eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer`，按改线涉及的层重建。复验通过 `allowPouredLayers` 限定允许变化的填充层。只有 `save=true` 且验证为 `PASS` 或 `NO_OP` 才保存。
 4. 复验判为 `ROLLBACK_REQUIRED` 时，默认 `autoRollback=true`，在同一会话调用 `undoLastCommandGroup` 原子撤销改线。原生覆铜重建不进入撤销历史，因此撤销后还要重建相同层。缺少原生撤销接口时，仅未重建覆铜的改线可尝试逆补丁。重新采集后文档和指纹均匹配才报告 `ROLLED_BACK`。撤销或回读校验失败报告 `DISK_RESTORE_REQUIRED`，停止编辑并按上文核验和恢复备份。关闭自动撤销时保留 `ROLLBACK_REQUIRED`。调用异常或超时须另行核查现场。
@@ -131,18 +159,21 @@ node src/benchmark-matrix.mjs --markdown
 
 `denseBoard` 使用双层合成板，三个受阻网络经 A* 穿过 0.5 mm 间距旋转焊盘阵列。规划器还自动修复阶梯、绕行并剪除三角环路的冗余边。初始 4 条长斜线含闭合边，其余七条规则各命中一次。修复后风格项为零，保留四项制造问题。将洞内焊盘在副本中改标为 GND，验证其仍与实心铜隔离。
 
+`v1Capabilities` 独立验证三组场景。`viaAndLayerJump` 合并执行盘中孔外移和双层绕障，分别核对孔数、连通和风格。`physicsAudit` 在四层板上检查微带、带状线、90 Ω 差分对、GND 分割缝和远距去耦。`silkscreenAdjacency` 对 2×3 阻容阵列应用位号补丁并复查。
+
 规模测试每器件两焊盘、一网三段线，每两网一孔，每百网一处长斜线。100、300、1000 器件的模型 JSON 实测分别为 88,787、270,449、909,249 字节。模型达到 32 MiB 时建议分块，此估算不含 CLI 封装。离线计时从建模到修复规划，规则评估复用拓扑结果，规划器包含自身复核。耗时与堆用量差值随运行环境和垃圾回收变化，未测峰值内存。
 
 ### 真机闭环评测
 
 `npm run benchmark` 只输出离线 Markdown。宿主机运行 `npm run benchmark:live` 追加真机表格，或用 `node src/benchmark-matrix.mjs --live` 输出含 `live` 的 JSON。命令优先使用 `LCEDA_CLI`，默认调用 `lceda-pro`。
 
-评测校验 `work/phase1/official` 下 `eprj3-example.eprj3` 与 `pcb/PCB1.epcb2` 的固定 SHA-256，完整复制目录后仅打开临时副本。新建的 headless 会话须激活 PCB `31fcc6617aca97ff`。结束时仅关闭本次会话并清理副本。三个场景分别计时。
+评测校验 `work/phase1/official` 下 `eprj3-example.eprj3` 与 `pcb/PCB1.epcb2` 的固定 SHA-256，仅打开位于 `os.tmpdir()` 下的独立目录副本。新建的 headless 会话须激活 PCB `31fcc6617aca97ff`。结束时仅关闭本次会话并清理副本。四个场景分别计时。
 
 | 场景 | 验证内容 |
 |---|---|
-| baseline | 全板拓扑覆盖完整，无未知原因，覆铜和辐条计数均大于零。记录快照耗时、原生 DRC 总数及耗时 |
+| baseline | 叠层有效，默认净距和丝印记录数均大于零。全板拓扑覆盖完整，无未知原因，覆铜和辐条计数均大于零。记录快照耗时、原生 DRC 总数及耗时 |
 | repairAndRebuild | 植入开放 U 形绕弯并保存，自动修直并重建顶层。要求 PASS、已保存、DRC 增量不大于零、目标网风格项清零且覆盖完整 |
+| viaAndSilkscreen | 在 (500, 500) mil 新增一颗 GND 12/24 mil 通孔，重建层 1、2 并保存。首个可见未锁定 Designator 沿 X 偏移 1 mil，回读后撤销并核对。两次事务均要求 PASS 且原生 DRC 增量不大于零 |
 | drcRollback | 越界补丁使原生 DRC 增加。要求 ROLLED_BACK、指纹复验通过、未保存且工程目录 SHA-256 不变 |
 
-真机计时包含 CLI 通信。各场景的 DRC 增量以该次改线前的原生 DRC 为基准。
+真机计时包含 CLI 通信。各场景的 DRC 增量以该次事务前的原生 DRC 为基准。

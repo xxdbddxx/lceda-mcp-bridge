@@ -1,4 +1,4 @@
-# LCEDA MCP Bridge 0.9.0
+# LCEDA MCP Bridge 1.0.0
 
 用于嘉立创 EDA 专业版的本机 MCP stdio 服务。可读取 PCB、分析网络与走线、预览局部改线，并在授权后执行和复核。
 
@@ -6,12 +6,21 @@
 
 | 模式 | 启动命令 | 工具范围 |
 |---|---|---|
-| 推荐给 JLCEDA Pro 4.1.70+ | `node src/mcp.mjs --mode cli` | 10 个官方 CLI、毫米模型与受控改线工具，无需安装扩展 |
-| 默认兼容模式 | `node src/mcp.mjs --mode all` | 38 个工具，含上述 10 个、26 个 3.2.x WebSocket 桥接工具及 2 个旧版审查工具 |
+| 推荐给 JLCEDA Pro 4.1.70+ | `node src/mcp.mjs --mode cli` | 13 个核心工具，含物理核查和丝印规划、应用，无需安装扩展 |
+| 默认兼容模式 | `node src/mcp.mjs --mode all` | 41 个工具，含上述 13 个、26 个 3.2.x WebSocket 桥接工具及 2 个旧版审查工具 |
 
 也支持 `--mode=cli`。命令行优先于环境变量 `LCEDA_MCP_MODE`，未设置时使用 `all`。非法值报 `INVALID_MCP_MODE` 并以状态码 1 退出。更改模式后重启 MCP 进程。
 
 ## 能力与范围
+
+- 官方 CLI 通过 `PCB_Layer.getStackup` 和 `PCB_Drc.getCurrentRuleConfiguration`、`getNetRules`、`getNetByNetRules` 读取叠层与板级规则，与离线 `.epcb2` 统一归一化。盲埋孔按已解析的起止层精确计算连通，跨度未知时报告覆盖缺口。
+- 在编辑计划中显式授权 `allowViaChanges: true` 才能原子提交线段和通孔增删。规划可分别开启 `relocateViaInPad: true` 外移普通盘中孔、`allowLayerJump: true` 双层换层绕障。
+- `pcb_model_physics` 和 `inspect.mjs physics` 提供微带、带状线单端阻抗及 IPC-2221 保守载流估算。通过 MCP 指定差分对可估算边缘耦合差分阻抗。叠层不全返回 `STACKUP_INCOMPLETE`，不输出电气估算。另按走线与参考铜边界的解析交点检查跨分割，核查换层回流孔和本地去耦回路长度。
+- `pcb_silkscreen_plan` 检查全板可见 `Designator` 的压焊盘、压孔、文字重叠、越板框及归属歧义，优先紧邻所属器件避障重排。`pcb_silkscreen_apply` 默认预览，授权后写入并回读属性。
+
+核心工具对器件本体布局（Component placement）只读，不自动移动器件坐标，也不依赖仅私有化构建可用的 `PCB_Dfm`。阻抗和载流采用闭式工程估算，不能替代电磁场仿真或制程实测。
+
+### 拓扑、规则与事务
 
 - 两个数据源共用 `lceda.board/v1` 毫米模型。拓扑分析支持直线、铜层圆弧（`arcs`）、通孔、旋转焊盘、圆角矩形（`RECT` roundness）、正多边形（`NGON`）和复杂多边形（`POLYGON`）焊盘。
 - 已重建的 `pouredMil` 支持实心铜的 `nonzero` 挖空、孤岛和热风焊盘开口十字辐条（`fill: false, lineWidth > 0`）。官方覆铜样板实测 `coverage.complete: true`。
@@ -41,15 +50,17 @@ node src/inspect.mjs doctor
 node src/inspect.mjs sessions
 node src/inspect.mjs document SESSION_ID
 node src/inspect.mjs analyze SESSION_ID PCB_UUID
+node src/inspect.mjs physics SESSION_ID PCB_UUID
+node src/inspect.mjs physics SNAPSHOT.json
 node src/inspect.mjs eprj3-list sample/project.eprj3
 node src/inspect.mjs eprj3 sample/project.eprj3 PCB_UUID
 npm test
 npm run benchmark
 ```
 
-在线分析前先确认会话和当前 PCB。`npm test` 与 `npm run benchmark` 纯离线，合成评测用回调模拟 DRC。
+在线分析前先确认会话和当前 PCB。`npm test` 与 `npm run benchmark` 纯离线，合成评测用回调模拟 DRC。`v1Capabilities` 覆盖盘中孔外移与换层、四层板物理核查和 2×3 阻容阵列位号重排。
 
-仅在宿主机显式运行 `npm run benchmark:live`（`--live`）时追加真机评测。它校验固定官方样本，在独立临时副本中新建无界面会话，检查覆铜与辐条拓扑、自动修线与按层重建保存、原生 DRC 退化后的撤销及磁盘完整性。详见[样本路径、规则参数与恢复流程](docs/board-model.md)。
+仅在宿主机显式运行 `npm run benchmark:live`（`--live`）时追加真机评测。它校验固定官方样本，在 `os.tmpdir()` 独立副本中新建无界面会话，检查叠层、净距规则、丝印与覆铜基线，验证自动修线、GND 通孔双层重建保存、位号偏移与撤销，以及原生 DRC 退化后的回滚和磁盘完整性。详见[样本路径、规则参数与恢复流程](docs/board-model.md)。
 
 ## 安全边界
 
