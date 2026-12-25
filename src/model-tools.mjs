@@ -4,7 +4,7 @@ import { boardModel, modelPage, sections } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
 import { evaluateRules, ruleIds } from './core/rules.mjs';
 import { planTrackRepairs } from './core/repair.mjs';
-import { executeTrackEdit } from './core/edit-executor.mjs';
+import { executeTrackEdit,throughVia } from './core/edit-executor.mjs';
 import { createEditPlan, verifyEditOutcome } from './core/edit-guard.mjs';
 import { bridgeSnapshot } from './adapters/bridge.mjs';
 import { officialCli } from './adapters/official-cli.mjs';
@@ -95,16 +95,19 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   const exceptions = z.object({exemptNets:ids,thermalPadIds:ids,exemptViaIds:ids}).strict().optional();
   register('pcb_repair_plan','基于冻结模型规划修线，返回毫米单位的候选补丁，不写入画布。',
     {handle:page.handle,documentUuid:page.documentUuid,allowedNets:z.array(z.string().min(1)).optional(),
+      relocateViaInPad:z.boolean().default(false),allowLayerJump:z.boolean().default(false),
       repairNeckdowns:z.boolean().default(false),minNetWidthsMm,
       clearanceMm:threshold,chamferMm:z.number().finite().nonnegative().optional(),maxChamferMm:threshold,exceptions},
     args => planTrackRepairs(frozen(args),{allowedNets:args.allowedNets,clearanceMm:args.clearanceMm,
+      relocateViaInPad:args.relocateViaInPad,allowLayerJump:args.allowLayerJump,
       repairNeckdowns:args.repairNeckdowns,chamferMm:args.chamferMm,
       ruleOptions:{minNetWidthsMm:args.minNetWidthsMm,maxChamferMm:args.maxChamferMm,exceptions:args.exceptions}}));
   const point = z.tuple([z.number().finite(),z.number().finite()]);
   register('pcb_track_edit_apply','按改版计划预览毫米走线补丁。仅 apply=true 写入指定 CLI 会话，默认不保存。',
     {planHandle:page.handle,documentUuid:page.documentUuid,sessionId:sessionId.optional(),
-      patch:z.object({deleteLineIds:z.array(z.string().min(1)),addLines:z.array(z.object({
-        net:z.string().min(1),layer,start:point,end:point,width:z.number().finite().positive()}).strict())}).strict(),
+      patch:z.object({deleteViaIds:z.array(z.string().min(1)).optional(),addVias:z.array(throughVia).optional(),
+        deleteLineIds:z.array(z.string().min(1)).default([]),addLines:z.array(z.object({
+        net:z.string().min(1),layer,start:point,end:point,width:z.number().finite().positive()}).strict()).default([])}).strict(),
       apply:z.boolean().default(false),save:z.boolean().default(false),autoRollback:z.boolean().default(true),
       runNativeDrc:z.boolean().default(false),rebuildPours:z.boolean().default(false)},
     async ({planHandle,documentUuid,sessionId,patch,apply,save,autoRollback,runNativeDrc,rebuildPours}) => {

@@ -168,13 +168,15 @@ function obstacleIndex(model,multi,deleted,ordered) {
   const addLine = l => stroke(l,l.width/2,l.layer,l.net,l.id);
   for (const l of model.lines) addLine(l);
   for (const p of model.pads) insert(p.layer === multi ? null : p.layer,p.net,padObstacle(p));
-  for (const v of model.vias) {
+  const removedVias = new Set();
+  function addVia(v) {
     const center = [v.x,v.y], r = v.diameter/2;
     const layers = viaCopperLayers(v,ordered,model.designRules?.blindViaSpans);
     const obstacle = {bounds:box(center,center,r),distance:l => pointDistance(center,l)-r};
     // Unresolved spans remain obstacles on every layer.
-    for (const layer of layers.length && layers !== ordered ? layers : [null]) insert(layer,v.net,obstacle);
+    for (const layer of layers.length && layers !== ordered ? layers : [null]) insert(layer,v.net,obstacle,v.id);
   }
+  for (const v of model.vias) addVia(v);
   for (const kind of ['polylines','regions','fills','arcs']) for (const p of model.rawMil[kind]) {
     const region = kind === 'regions', outline = kind === 'polylines' && p.layer === 11;
     if (region && Array.isArray(p.ruleTypes) && !p.ruleTypes.some(t => [1,5].includes(Number(t)))) continue;
@@ -222,13 +224,34 @@ function obstacleIndex(model,multi,deleted,ordered) {
     });
     for (const item of small ? nearby : all) {
       const {layer,net,id,bounds:[a,b,c,d]} = item;
-      if (net === line.net || (layer !== null && layer !== line.layer) || deleted.has(id) ||
+      if (net === line.net || (layer !== null && layer !== line.layer) || deleted.has(id) || removedVias.has(id) ||
           a > u || c < x || b > v || d < y) continue;
       if (item.distance(line)+1e-12 < min) return false;
     }
     return true;
   }
-  return {clear,addLine};
+  function addPouredCopper() {
+    const nets = new Map(model.rawMil.pours.map(p => [p.primitiveId,p.net]));
+    for (const part of model.pouredMil ?? []) for (const f of part.fills ?? []) {
+      const net = nets.get(part.pourPrimitiveId), r = mm(f.lineWidth ?? 0)/2;
+      const boundary = (f.rings ?? []).flatMap(path => {
+        const points = rawPoints({path});
+        if (f.fill && points.length && dist(points[0],points.at(-1))) points.push(points[0]);
+        return edges(points);
+      });
+      if (!boundary.length) continue;
+      if (!f.fill) {
+        for (const edge of boundary) stroke(edge,r,part.layer,net);
+        continue;
+      }
+      const bounds = boundary.reduce(([x,y,u,v],{start:[a,b]}) =>
+        [Math.min(x,a-r),Math.min(y,b-r),Math.max(u,a+r),Math.max(v,b+r)],
+        [Infinity,Infinity,-Infinity,-Infinity]);
+      insert(part.layer,net,{bounds,distance:l => pointInComplexPolygon(l.start,boundary) ? 0 :
+        boundary.reduce((d,e) => Math.min(d,segmentDistance(l,e)-r),Infinity)});
+    }
+  }
+  return {clear,addLine,addVia,removedVias,addPouredCopper};
 }
 
 function* route([a,b],margin,step,clear,tol) {
@@ -311,10 +334,10 @@ function sliceIndex(model,topology) {
   const undeclared = new Set(model.undeclaredNets);
   function singleNetSlice(net) {
     return {...model,nets:[net],undeclaredNets:undeclared.has(net) ? [net] : [],components:[],
-      lines:lines.get(net),pads:pads.get(net) ?? [],vias:vias.get(net) ?? [],
+      lines:lines.get(net) ?? [],pads:pads.get(net) ?? [],vias:vias.get(net) ?? [],
       rawMil:Object.fromEntries(raw.map(([k,groups]) => [k,groups.get(net) ?? []]))};
   }
-  return {singleNetSlice,lines,counts};
+  return {singleNetSlice,lines,vias,counts};
 }
 
 const loopRule = 'SAME_NET_REDUNDANT_LOOP', neckRule = 'EXCESSIVE_NECKDOWN_LENGTH';
@@ -348,9 +371,102 @@ function breakLoop(current,orig,cycles,baseCount,opts,tol) {
   return {removed,trial,count:topology.nets[0].connectedComponents.length};
 }
 
+const center = v => [v.x,v.y];
+const directions = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
+function* sites([x,y],bounds,offset,step,rings) {
+  const [left,bottom,right,top] = bounds;
+  for (let i = 0; i < rings; i++) for (const [dx,dy] of directions) {
+    const extent = Math.max(dx > 0 ? right-x : dx < 0 ? x-left : 0,
+      dy > 0 ? top-y : dy < 0 ? y-bottom : 0);
+    const r = extent+(offset+i*step)/Math.hypot(dx,dy);
+    yield [x+dx*r,y+dy*r];
+  }
+}
+
+function viaSearch(model,index,layers,gap,opts) {
+  index.addPouredCopper();
+  const native = model.designRules?.defaultDrillClearanceMm;
+  const different = opts.minDrillClearanceMm ?? (positive(native) ? native : .25);
+  const same = opts.sameNetMinDrillClearanceMm ?? .2;
+  const holes = model.vias.slice(), pads = model.pads.map(p => {
+    const [type,w,h] = p.holeRawMil ?? [];
+    if (positive(w)) holes.push({...p,drill:mm(type === 'ROUND' ? w : Math.max(w,h ?? 0))});
+    return {...padObstacle(p),net:p.net};
+  });
+  const drillKeepouts = model.rawMil.regions.filter(r => r.ruleTypes?.some(t => [3,4].includes(Number(t))))
+    .map(rawPoints).filter(points => points.length >= 3).map(polygonDistance);
+  const outlines = model.rawMil.polylines.filter(p => p.layer === 11).map(rawPoints)
+    .filter(p => p.length > 3 && dist(p[0],p.at(-1)) < 1e-6).map(edges);
+  const spaced = (a,b) => dist(center(a),center(b))+1e-12 >=
+    (a.drill+b.drill)/2+(a.net === b.net ? same : different);
+  function safe(v,ignore) {
+    const p = center(v), probe = {net:v.net,start:p,end:p,width:v.diameter};
+    if (outlines.length && outlines.filter(e => pointInComplexPolygon(p,e)).length%2 !== 1) return false;
+    return drillKeepouts.every(distance => distance(probe) >= gap+v.diameter/2) &&
+      layers.every(layer => index.clear({...probe,layer},gap)) &&
+      pads.every(a => a.net !== v.net || a.distance(probe)+1e-12 >= gap+v.diameter/2) &&
+      holes.every(h => h.id === ignore || index.removedVias.has(h.id) || spaced(v,h));
+  }
+  return {safe,spaced,holes};
+}
+
+function* jumps(ends,current,layer,layers,width,size,search,clearLine,step,margin,chamfer,tol) {
+  const net = current.nets[0];
+  function* links(a,b,on,detour) {
+    if (dist(a,b) <= tol) { yield []; return; }
+    const clear = (start,end) => clearLine({net,layer:on,start,end,width});
+    const lines = path => edges(path).map(e => ({...e,net,layer:on,width}));
+    for (const path of paths([a,b],chamfer,tol)) {
+      const run = lines(path);
+      if (run.every(clearLine)) yield run;
+    }
+    if (detour) for (const path of route([a,b],margin,step,clear,tol)) {
+      yield lines(chamferPath(path,chamfer,clear,tol));
+      yield lines(path);
+    }
+  }
+  const existing = current.vias.filter(v => v.viaType === 0 && !v.blindRule);
+  function choices(p) {
+    const reuse = existing.slice().sort((a,b) => dist(p,center(a))-dist(p,center(b)) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const old = [], fresh = [];
+    function trySite(v,list) {
+      const run = links(p,center(v),layer,list === old).next().value;
+      if (run) list.push({v,run});
+    }
+    for (const v of reuse.slice(0,12)) {
+      trySite(v,old);
+    }
+    for (const [x,y] of sites(p,box(p,p,0),size.diameter/2+step,step,Math.min(16,Math.ceil(margin/step)))) {
+      const v = {net,x,y,drill:size.drill,diameter:size.diameter,viaType:0};
+      if (search.safe(v)) trySite(v,fresh);
+      if (fresh.length >= 12) break;
+    }
+    return [old,fresh];
+  }
+  const [left,right] = ends.map(choices);
+  for (const [i,j] of [[0,0],[0,1],[1,0],[1,1]]) for (const alt of layers) {
+    if (alt === layer) continue;
+    for (const a of left[i]) for (const b of right[j]) {
+      if (a.v === b.v || !search.spaced(a.v,b.v)) continue;
+      const addVias = [...(i ? [a.v] : []),...(j ? [b.v] : [])];
+      for (const middle of links(center(a.v),center(b.v),alt,true)) {
+        yield {addVias,addLines:[...a.run,...middle,...b.run.toReversed()
+          .map(l => ({...l,start:l.end,end:l.start}))]};
+      }
+    }
+  }
+}
+
 export function planTrackRepairs(model,options = {}) {
   if (model?.schema !== 'lceda.board/v1') throw Error('INVALID_BOARD_MODEL');
   if (!plain(options)) invalid();
+  const defaults = model.designRules?.defaultViaMm;
+  const {relocateViaInPad = false,allowLayerJump = false,viaSizeMm = {
+    drill:defaults?.drillDefault ?? .3048,diameter:defaults?.diameterDefault ?? .6096}} = options;
+  if (typeof relocateViaInPad !== 'boolean' || typeof allowLayerJump !== 'boolean' ||
+      ((allowLayerJump || options.viaSizeMm !== undefined) && (!plain(viaSizeMm) ||
+        !positive(viaSizeMm.drill) || !positive(viaSizeMm.diameter) || viaSizeMm.diameter <= viaSizeMm.drill))) invalid();
   const baseline = model.designRules?.defaultClearanceMm;
   const fallback = options.ruleOptions?.minClearanceMm === undefined && positive(baseline) ? baseline : .2;
   const {repairNeckdowns = false,allowedNets,clearanceMm = fallback,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
@@ -367,16 +483,20 @@ export function planTrackRepairs(model,options = {}) {
     if (['INVALID_RULE_OPTIONS','INVALID_TOPOLOGY_OPTIONS'].includes(e.message)) invalid();
     throw e;
   }
-  const targets = rules.findings.filter(f => (f.category === 'style' || (repairNeckdowns && f.ruleId === neckRule)) &&
+  const targets = rules.findings.filter(f => (f.category === 'style' ||
+    (relocateViaInPad && f.ruleId === 'VIA_IN_SMD_PAD') || (repairNeckdowns && f.ruleId === neckRule)) &&
     (!allowedNets || allowedNets.includes(f.net))).sort((a,b) => (b.ruleId === loopRule)-(a.ruleId === loopRule));
   const byId = new Map(model.lines.map(l => [l.id,l]));
   const proposals = [], skipped = [], deleted = new Set();
   const slices = sliceIndex(model,topology), index = obstacleIndex(model,multiLayerId,deleted,orderedCopperLayers(model,topology.copperLayerIds));
+  const layers = topology.copperLayerIds.slice().sort((a,b) => a-b);
+  const search = (relocateViaInPad || allowLayerJump) && viaSearch(model,index,layers,clearanceMm,ruleOptions);
+  const reservedIds = new Set([...model.vias,...model.pads].map(v => v.id));
   const pours = new Set(model.rawMil.pours.map(p => p.layer));
   let next = 0;
   function withId(l) {
     let id;
-    do { id = 'repair:'+next++; } while (byId.has(id));
+    do { id = 'repair:'+next++; } while (byId.has(id) || reservedIds.has(id));
     return {...l,id,locked:false};
   }
   for (const {ruleId:findingRuleId,net,layer,primitiveIds,evidence} of targets) {
@@ -386,7 +506,15 @@ export function planTrackRepairs(model,options = {}) {
     if (!net || !slices.counts.has(net)) { skip('HETEROGENEOUS_SEGMENTS'); continue; }
     const current = slices.singleNetSlice(net);
     const overlap = primitiveIds.some(id => deleted.has(id));
-    function accept(trial,count,removed,addLines,candidateIndex) {
+    function accept(trial,count,removed,addLines,candidateIndex,addVias,deleteViaIds = []) {
+      if (addVias) {
+        slices.vias.set(net,trial.vias);
+        for (const id of deleteViaIds) index.removedVias.add(id);
+        for (const v of trial.vias.slice(trial.vias.length-addVias.length)) {
+          index.addVia(v);
+          search.holes.push(v);
+        }
+      }
       slices.lines.set(net,trial.lines);
       slices.counts.set(net,count);
       const deleteLineIds = removed.map(l => l.id).sort();
@@ -394,7 +522,52 @@ export function planTrackRepairs(model,options = {}) {
       for (const l of trial.lines.slice(trial.lines.length-addLines.length)) index.addLine(l);
       const beforeLengthMm = length(removed), afterLengthMm = length(addLines);
       proposals.push({...key,deleteLineIds,addLines,beforeLengthMm,afterLengthMm,
-        lengthDeltaMm:afterLengthMm-beforeLengthMm,candidateIndex,pourRebuildRecommended:pours.has(layer)});
+        lengthDeltaMm:afterLengthMm-beforeLengthMm,candidateIndex,...(addVias ? {addVias,deleteViaIds} : {}),
+        pourRebuildRecommended:addVias?.length ? layers.some(l => pours.has(l)) :
+          pours.has(layer) || addLines.some(l => pours.has(l.layer))});
+    }
+    const clearLine = l => index.clear(l,clearanceMm);
+    let previous;
+    function tryViaEdit(removed,addLines,addVias,deleteViaIds = []) {
+      if (!addLines.every(clearLine)) return false;
+      const added = addLines.map(withId), inserted = addVias.map(v => withId({...v,blindRule:null}));
+      const trial = {...current,lines:current.lines.filter(l => !removed.includes(l)).concat(added),
+        vias:current.vias.filter(v => !deleteViaIds.includes(v.id)).concat(inserted)};
+      const t = analyzeTopology(trial,ruleOptions), count = t.nets[0].connectedComponents.length;
+      if (count > slices.counts.get(net)) return false;
+      const signature = f => JSON.stringify([f.ruleId,f.layer,f.primitiveIds]);
+      previous ??= new Set(evaluateRules(current,ruleOptions).findings.map(signature));
+      const check = evaluateRules(trial,{...ruleOptions,topologyResult:t});
+      if (check.findings.some(f => !previous.has(signature(f)))) return false;
+      // Pair-specific clearance rules need the other nets as well.
+      const ids = new Set([...added,...inserted].map(p => p.id));
+      const all = groups => [...groups].filter(([name]) => name !== net).flatMap(([,rows]) => rows);
+      const full = {...model,lines:trial.lines.concat(all(slices.lines)),vias:trial.vias.concat(all(slices.vias))};
+      if (evaluateRules(full,ruleOptions).findings.some(f => f.primitiveIds.some(id => ids.has(id)))) return false;
+      accept(trial,count,removed,addLines,3,addVias,deleteViaIds);
+      return true;
+    }
+    if (findingRuleId === 'VIA_IN_SMD_PAD') {
+      const {padId,viaId} = evidence;
+      if (index.removedVias.has(viaId)) { skip('OVERLAPPING_PROPOSAL'); continue; }
+      const v = current.vias.find(q => q.id === viaId), pad = current.pads.find(p => p.id === padId);
+      if (v?.locked) { skip('LOCKED_VIA'); continue; }
+      if (!v || v.viaType !== 0 || v.blindRule || !pad || !layers.includes(layer) || !positive(v.drill) ||
+          !(v.diameter > v.drill)) { skip('CLEARANCE_CONFLICT'); continue; }
+      const start = center(v), connected = current.lines.filter(l => layers.includes(l.layer) &&
+        pointDistance(start,l) <= tol);
+      const width = connected.length ? Math.min(...connected.map(l => l.width)) :
+        model.designRules?.defaultTrackWidthMm?.preferred ?? .254;
+      const fan = [...new Set([layer,...connected.map(l => l.layer)])].sort((a,b) => a-b);
+      let moved = false;
+      for (const end of sites(start,padObstacle(pad).bounds,v.diameter/2+clearanceMm,gridStepMm,2)) {
+        const via = {net,x:end[0],y:end[1],drill:v.drill,diameter:v.diameter,viaType:0};
+        if (!search.safe(via,v.id)) continue;
+        const addLines = fan.map(layer => ({net,layer,width,start,end}));
+        if (tryViaEdit([],addLines,[via],[v.id])) { moved = true; break; }
+      }
+      if (!moved) skip('CLEARANCE_CONFLICT');
+      continue;
     }
     if (findingRuleId === loopRule) {
       if (overlap) { skip('OVERLAPPING_PROPOSAL'); continue; }
@@ -437,7 +610,7 @@ export function planTrackRepairs(model,options = {}) {
       const simple = paths(ends,chamferMm,tol);
       yield* simple.entries();
       if (reason === 'STYLE_CONFLICT' && !best) yield* paths(ends,0,tol).entries();
-      if (collisionFree) return;
+      if (collisionFree && (!allowLayerJump || best)) return;
       for (const raw of route(ends,searchMarginMm,gridStepMm,clear,tol)) {
         const shaped = chamferPath(raw,chamferMm,clear,tol);
         if (shaped.length > raw.length) yield [2,shaped];
@@ -463,13 +636,23 @@ export function planTrackRepairs(model,options = {}) {
       }
       best = {trial,count,addLines,afterLengthMm,candidateIndex:i+1};
     }
+    if (!best && allowLayerJump && layers.length > 1) {
+      for (const {addLines,addVias} of jumps(ends,current,layer,layers,width,viaSizeMm,search,
+        clearLine,gridStepMm,searchMarginMm,chamferMm,tol)) {
+        if (tryViaEdit(orig,addLines,addVias)) break;
+      }
+      if (deleted.has(orig[0].id)) continue;
+    }
     if (!best) { skip(reason); continue; }
     accept(best.trial,best.count,orig,best.addLines,best.candidateIndex);
   }
+  const addVias = proposals.flatMap(p => p.addVias ?? []);
+  const viaPatch = addVias.length || index.removedVias.size ?
+    {deleteViaIds:[...index.removedVias].sort(),addVias} : {};
   return {schema:'lceda.repair-plan/v1',documentUuid:model.documentUuid,units:'mm',clearanceMm,chamferMm,
     pourRebuildRecommended:proposals.some(p => p.pourRebuildRecommended),
     coverageComplete:topology.coverage.complete,proposals,skipped,
-    combinedPatch:{deleteLineIds:[...deleted].sort(),addLines:proposals.flatMap(p => p.addLines)},
+    combinedPatch:{deleteLineIds:[...deleted].sort(),addLines:proposals.flatMap(p => p.addLines),...viaPatch},
     summary:{totalTargetFindings:targets.length,repairableCount:proposals.length,skippedCount:skipped.length,
       totalLengthDeltaMm:proposals.reduce((s,p) => s+p.lengthDeltaMm,0)}};
 }

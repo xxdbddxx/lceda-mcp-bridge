@@ -298,3 +298,92 @@ test('unassigned loops have no net connectivity baseline and are skipped', () =>
   for (const l of m.lines) l.net = '';
   assert.equal(planTrackRepairs(m).skipped[0].reason,'HETEROGENEOUS_SEGMENTS');
 });
+
+function repaired(m,p) {
+  return {...patched(m,p),vias:m.vias.filter(v => !p.deleteViaIds?.includes(v.id))
+    .concat((p.addVias ?? []).map((v,i) => ({...v,id:'nv'+i,locked:false,blindRule:null})))};
+}
+function inPad() {
+  const m = board([[0,0],[0,2]]);
+  m.lines.push({...m.lines[0],id:'bottom',layer:2,end:[0,-2]});
+  m.pads = [{...pad(0,0,'A'),layer:1,shapeRawMil:['RECT',40,40]}];
+  m.vias = [{...via(0,0),net:'A',locked:false}];
+  return m;
+}
+test('via relocation preserves both layers and respects exceptions and scope', () => {
+  const m = inPad(), opts = {relocateViaInPad:true};
+  for (const options of [{},{...opts,allowedNets:['B']},{...opts,ruleOptions:{exceptions:{thermalPadIds:['p0']}}}])
+    assert.deepEqual(planTrackRepairs(m,options).combinedPatch,{deleteLineIds:[],addLines:[]});
+  const {combinedPatch:p} = planTrackRepairs(m,opts);
+  assert.deepEqual(p.deleteViaIds,['v0']);
+  assert.deepEqual(p.addLines.map(l => l.layer),[1,2]);
+  assert.ok(p.addVias[0].x >= .808);
+  const next = repaired(m,p);
+  assert.deepEqual(evaluateRules(next).findings,[]);
+  assert.equal(analyzeTopology(next).nets[0].connectedComponents.length,1);
+  m.vias[0].locked = true;
+  assert.equal(planTrackRepairs(m,opts).skipped[0].reason,'LOCKED_VIA');
+});
+test('blocked fanout and invalid via options fail safely', () => {
+  const m = inPad();
+  for (const [i,[x,y]] of [[1,0],[-1,0],[0,1],[0,-1]].entries())
+    m.pads.push({...pad(x,y),id:'wall'+i,layer:2,shapeRawMil:['RECT',x ? 20 : 120,y ? 20 : 120]});
+  const r = planTrackRepairs(m,{relocateViaInPad:true});
+  assert.equal(r.skipped[0].reason,'CLEARANCE_CONFLICT');
+  assert.equal(r.proposals.length,0);
+  for (const opts of [{allowLayerJump:1},{relocateViaInPad:null},{viaSizeMm:{diameter:.2,drill:.3}}])
+    assert.throws(() => planTrackRepairs(m,opts),/INVALID_REPAIR_OPTIONS/);
+});
+test('top wall requires opt-in layer jump, with existing through vias preferred', () => {
+  const m = board([[0,0],[6,2]]);
+  m.pads = [pad(0,0,'A'),pad(6,2,'A'),{...pad(3,1),layer:1,shapeRawMil:['RECT',30,800]}];
+  m.pads[0].layer = m.pads[1].layer = 1;
+  assert.equal(planTrackRepairs(m).skipped[0].reason,'CLEARANCE_CONFLICT');
+  for (const reuse of [0,1,2]) {
+    m.vias = [[0,1],[6,1]].slice(0,reuse).map(([x,y]) => ({...via(x,y),net:'A'}));
+    const {combinedPatch:p} = planTrackRepairs(m,{allowLayerJump:true});
+    assert.equal(p.addVias?.length ?? 0,2-reuse);
+    assert.ok(p.addLines.some(l => l.layer === 2));
+    assert.equal('deleteViaIds' in p,reuse !== 2);
+    const next = repaired(m,p);
+    assert.deepEqual(evaluateRules(next).findings,[]);
+    assert.equal(analyzeTopology(next).nets[0].connectedComponents.length,1);
+  }
+});
+
+test('relocation checks inner copper, drill clearance and board outline even without traces', () => {
+  const m = inPad();
+  m.lines = [];
+  m.copperLayers = 3;
+  m.copperLayerIds = [1,15,2];
+  m.rawMil.pours = [{primitiveId:'plane',net:'B',layer:15}];
+  m.pouredMil = [{primitiveId:'fill',pourPrimitiveId:'plane',layer:15,
+    fills:[{fill:true,rings:[['R',22,50,30,100]]}]}];
+  m.rawMil.polylines = [{primitiveId:'edge',layer:11,path:['R',-22,60,90,120]}];
+  m.vias.push({...via(0,1.1),id:'other',net:'A'});
+  const r = planTrackRepairs(m,{relocateViaInPad:true});
+  assert.equal(r.pourRebuildRecommended,true);
+  assert.ok(r.combinedPatch.addVias[0].y < 0);
+  assert.equal(r.combinedPatch.addLines[0].width,.254);
+  assert.deepEqual(evaluateRules(repaired(m,r.combinedPatch)).findings,[]);
+});
+test('a barrier on both layers leaves the patch empty', () => {
+  const m = board([[0,0],[6,2]]);
+  m.pads = [{...pad(3,1),shapeRawMil:['RECT',30,800]}];
+  const r = planTrackRepairs(m,{allowLayerJump:true});
+  assert.equal(r.skipped[0].reason,'CLEARANCE_CONFLICT');
+  assert.deepEqual(r.combinedPatch,{deleteLineIds:[],addLines:[]});
+});
+
+test('jump sizes follow native defaults and explicit overrides, excluding blind vias', () => {
+  const m = board([[0,0],[6,2]]);
+  m.pads = [{...pad(3,1),layer:1,shapeRawMil:['RECT',30,800]}];
+  m.vias = [{...via(0,1),net:'A',blindRule:'blind'}];
+  m.designRules = {defaultViaMm:{drillDefault:.25,diameterDefault:.55}};
+  for (const viaSizeMm of [undefined,{drill:.3,diameter:.7}]) {
+    const {combinedPatch:p} = planTrackRepairs(m,{allowLayerJump:true,viaSizeMm});
+    assert.equal(p.addVias.length,2);
+    for (const {diameter,drill} of p.addVias)
+      assert.deepEqual({diameter,drill},viaSizeMm ?? {diameter:.55,drill:.25});
+  }
+});

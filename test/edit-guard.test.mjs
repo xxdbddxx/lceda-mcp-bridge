@@ -178,3 +178,10 @@ test('only declared fills on permitted layers may change and GND must stay conne
   rollback(outcome,'TOPOLOGY_REGRESSION');
   assert.deepEqual(outcome.violations.find(v => v.code === 'TOPOLOGY_REGRESSION').detail.lost,['GND']);
 });
+
+test('via authorization requires literal true even on readback', () => {
+  const m = board(), plan = createEditPlan(m,{...options,allowedNets:['B']});
+  const after = {...m,vias:[]};
+  const result = verifyEditOutcome({...plan,scope:{...plan.scope,allowViaChanges:1}},after);
+  assert.ok(result.violations.some(v => v.code === 'VIA_CHANGE_NOT_ALLOWED'));
+});

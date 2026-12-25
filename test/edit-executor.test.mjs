@@ -193,3 +193,37 @@ test('rebuild opt-in previews borders and verifies original copper after native 
     if (status === 'DISK_RESTORE_REQUIRED') assert.equal(result.rollbackError,'ROLLBACK_FINGERPRINT_MISMATCH');
   }
 });
+
+test('via-only preflight enforces scope and geometry before reading', async () => {
+  const v = {net:'A',x:2,y:1,diameter:.6,drill:.3,viaType:0};
+  const model = {...before,vias:[{...v,id:'v',locked:true,blindRule:null}]};
+  const enabled = createEditPlan(model,{...options,allowViaChanges:true});
+  for (const [p,patch,code] of [[plan,{addVias:[v]},'VIA_CHANGE_NOT_ALLOWED'],
+    [enabled,{deleteViaIds:['v']},'LOCKED_VIA'],[enabled,{deleteViaIds:['x']},'UNKNOWN_VIA_ID'],
+    [enabled,{addVias:[{...v,net:'B'}]},'OUT_OF_SCOPE_NET'],
+    ...[{drill:.6},{x:Infinity},{viaType:1}].map(o => [enabled,{addVias:[{...v,...o}]},'INVALID_VIA_GEOMETRY'])]) {
+    const r = await executeTrackEdit({plan:p,patch,apply:true,readSnapshot:assert.fail,applyPatch:assert.fail});
+    assert.equal(r.status,'BLOCKED');
+    assert.equal(r.blockedReasons[0].code,code);
+  }
+  await assert.rejects(executeTrackEdit({plan,patch:{addVias:null}}),/INVALID_PATCH/);
+  assert.deepEqual(await executeTrackEdit({plan,patch:{...patch,addVias:[],deleteViaIds:[]}}),
+    await executeTrackEdit({plan,patch}));
+});
+test('via preview includes every scoped layer and rollback verifies restoration', async () => {
+  const v = {net:'A',x:2,y:1,diameter:.6,drill:.3,viaType:0};
+  const input = {plan:createEditPlan(before,{...options,allowedLayers:[2,1],allowViaChanges:true}),
+    patch:{addVias:[v]},rebuildPours:true};
+  const {preview} = await executeTrackEdit(input);
+  assert.deepEqual([preview.deleteViaCount,preview.addViaCount,preview.affectedLayers],[0,1,[1,2]]);
+  for (const net of ['A','B']) {
+    const snapshots = [before,{...before,vias:[{...v,net,id:'v',blindRule:null,locked:false}]},before];
+    const r = await executeTrackEdit({...input,apply:true,readSnapshot:async () => snapshots.shift(),
+      applyPatch:async p => {
+        assert.equal(p.allowViaChanges,true);
+        assert.deepEqual(p.addVias,[v]);
+        return {createdViaIds:['v']};
+      },rollbackPatch:async p => assert.deepEqual(p.createdViaIds,['v'])});
+    assert.equal(r.status,net === 'A' ? 'PASS' : 'ROLLED_BACK');
+  }
+});

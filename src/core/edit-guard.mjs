@@ -147,7 +147,7 @@ export function verifyEditOutcome(plan,afterModel,options = {}) {
   check('OUT_OF_SCOPE_NET_CHANGE',p => !scope.allowedNets.includes(p.net));
   if (scope.allowedLayers)
     check('OUT_OF_SCOPE_LAYER_CHANGE',p => p.layer !== null && !scope.allowedLayers.includes(p.layer));
-  if (!scope.allowViaChanges) check('VIA_CHANGE_NOT_ALLOWED',p => p.layer === null);
+  if (scope.allowViaChanges !== true) check('VIA_CHANGE_NOT_ALLOWED',p => p.layer === null);
 
   const disconnected = new Set(topology.nets.filter(n => n.status === 'disconnected').map(n => n.name));
   const lost = disconnected.size ? analyzeTopology(before).nets

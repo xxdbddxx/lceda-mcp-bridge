@@ -7,6 +7,9 @@ const scopeSchema = z.object({allowedNets:z.array(z.string().trim().min(1)).min(
 const point = z.tuple([z.number().finite(),z.number().finite()]);
 const geometry = z.object({start:point,end:point,width:z.number().finite().positive()})
   .refine(({start,end}) => start[0] !== end[0] || start[1] !== end[1]);
+export const throughVia = z.object({net:z.string().min(1),x:z.number().finite(),y:z.number().finite(),
+  drill:z.number().finite().positive(),diameter:z.number().finite().positive(),viaType:z.literal(0).default(0)})
+  .strict().refine(v => v.diameter > v.drill);
 const length = l => Math.hypot(l.end[0]-l.start[0],l.end[1]-l.start[1]);
 
 function validatePlan(plan) {
@@ -28,8 +31,8 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
   const {allowedNets,allowedLayers} = plan.scope;
   const effectiveLayers = allowedLayers ?? model.copperLayerIds ??
     Array.from({length:model.copperLayers},(_,i) => i < 2 ? i+1 : i+13);
-  const {deleteLineIds:ids = [],addLines:lines = []} = patch;
-  if (!Array.isArray(ids) || !Array.isArray(lines)) throw Error('INVALID_PATCH');
+  const {deleteLineIds:ids = [],addLines:lines = [],deleteViaIds:viaIds = [],addVias:vias = []} = patch ?? {};
+  if (!patch || ![ids,lines,viaIds,vias].every(Array.isArray)) throw Error('INVALID_PATCH');
   const deleteLineIds = [...new Set(ids)].sort();
   const addLines = structuredClone(lines);
   const byId = new Map(model.lines.map(l => [l.id,l]));
@@ -40,6 +43,29 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
     if (!effectiveLayers.includes(line?.layer)) block('OUT_OF_SCOPE_LAYER',detail);
     if (typeof line?.net === 'string') nets.add(line.net);
     if (Number.isInteger(line?.layer)) affected.add(line.layer);
+  }
+  const deleteViaIds = [...new Set(viaIds)].sort(), addVias = [];
+  const viaChanges = deleteViaIds.length || vias.length;
+  if (viaChanges) {
+    if (plan.scope.allowViaChanges !== true) block('VIA_CHANGE_NOT_ALLOWED',viaChanges);
+    for (const layer of effectiveLayers) affected.add(layer);
+    const byVia = new Map(model.vias.map(v => [v.id,v]));
+    function checkNet(v,detail) {
+      if (!allowedNets.includes(v?.net)) block('OUT_OF_SCOPE_NET',detail);
+      if (typeof v?.net === 'string') nets.add(v.net);
+    }
+    for (const id of deleteViaIds) {
+      const via = byVia.get(id);
+      if (!via) { block('UNKNOWN_VIA_ID',id); continue; }
+      if (via.locked) block('LOCKED_VIA',id);
+      checkNet(via,id);
+    }
+    for (const [i,v] of vias.entries()) {
+      checkNet(v,i);
+      const parsed = throughVia.safeParse(v);
+      if (!parsed.success) block('INVALID_VIA_GEOMETRY',i);
+      else addVias.push(parsed.data);
+    }
   }
   let deletedLengthMm = 0, addedLengthMm = 0;
   for (const id of deleteLineIds) {
@@ -54,10 +80,11 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
     if (!geometry.safeParse(line).success) block('INVALID_LINE_GEOMETRY',i);
     else addedLengthMm += length(line);
   }
-  if (!deleteLineIds.length && !addLines.length) blockedReasons.push({code:'EMPTY_PATCH'});
+  if (!viaChanges && !deleteLineIds.length && !addLines.length) blockedReasons.push({code:'EMPTY_PATCH'});
   const preview = {deleteCount:deleteLineIds.length,addCount:addLines.length,affectedNets:[...nets].sort(),
     affectedLayers:[...affected].sort((a,b) => a-b),deletedLengthMm,addedLengthMm,
     lengthDeltaMm:addedLengthMm-deletedLengthMm};
+  if (viaChanges) Object.assign(preview,{deleteViaCount:deleteViaIds.length,addViaCount:vias.length});
   if (rebuildPours) {
     preview.rebuildPours = true;
     preview.pourRebuildLayers = preview.affectedLayers.filter(layer => model.rawMil.pours?.some(p => p.layer === layer));
@@ -79,6 +106,7 @@ export async function executeTrackEdit({plan,patch = {},apply = false,save = fal
   }
   const deferred = typeof saveDocument === 'function';
   const patchResult = await applyPatch({allowedNets,allowedLayers:effectiveLayers,deleteLineIds,addLines,
+    ...(viaChanges ? {allowViaChanges:true,deleteViaIds,addVias} : {}),
     save:deferred ? false : save,...(rebuildPours ? {rebuildPours} : {})});
   const after = await readSnapshot();
   const afterDrc = runNativeDrc ? await readDrc() : undefined;

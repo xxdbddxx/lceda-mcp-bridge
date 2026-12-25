@@ -272,3 +272,24 @@ test('track edit and standalone verification expose explicit pour options', asyn
   assert.equal((await verify()).verdict,'ROLLBACK_REQUIRED');
   assert.equal((await verify({allowPouredLayers:[1]})).verdict,'PASS');
 });
+
+test('MCP repair flags opt into via proposals and edit schemas validate through vias', async () => {
+  const {raw,call} = setup();
+  const base = {net:'A',primitiveLock:false};
+  raw.board.pads = [{...base,primitiveId:'p',layer:1,x:0,y:0,padNumber:'1',rotation:0,pad:['RECT',40,40]},
+    {...base,primitiveId:'wall',net:'B',layer:1,x:400,y:0,padNumber:'2',rotation:0,pad:['RECT',20,800]}];
+  raw.board.vias = [{...base,primitiveId:'v',x:0,y:0,holeDiameter:10,diameter:20,viaType:0}];
+  raw.board.lines = [{...base,primitiveId:'l',layer:1,lineWidth:8,startX:300,startY:0,endX:500,endY:80}];
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  const repair = args => call('pcb_repair_plan',{...doc,handle,...args});
+  assert.equal((await repair()).proposals.length,0);
+  const {combinedPatch:patch} = await repair({allowLayerJump:true,relocateViaInPad:true});
+  assert.deepEqual(patch.deleteViaIds,['v']);
+  assert.ok(patch.addLines.some(l => l.layer === 2));
+  const {planHandle} = await call('pcb_edit_plan_create',{...doc,handle,allowedNets:['A'],
+    allowViaChanges:true,backupPath:'a.epro2'});
+  const edit = p => call('pcb_track_edit_apply',{...doc,planHandle,patch:p});
+  assert.equal((await edit(patch)).status,'PREVIEW_READY');
+  for (const extra of [{viaType:1},{drill:5},{x:Infinity}])
+    await assert.rejects(edit({addVias:[{...patch.addVias[0],...extra}]}),z.ZodError);
+});

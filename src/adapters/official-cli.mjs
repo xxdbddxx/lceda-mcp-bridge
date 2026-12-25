@@ -17,6 +17,10 @@ const mm = z.number().finite().refine(v => Number.isFinite(v/0.0254));
 const point = z.tuple([mm,mm]);
 const patchSchema = z.object({
   allowedNets:z.array(z.string().min(1)).min(1),allowedLayers:z.array(layerId).min(1),
+  allowViaChanges:z.boolean().default(false),deleteViaIds:z.array(z.string().min(1)).default([]),
+  addVias:z.array(z.object({net:z.string().min(1),x:mm,y:mm,drill:mm.refine(v => v > 0),
+    diameter:mm.refine(v => v > 0),viaType:z.literal(0).default(0)}).strict()
+    .refine(v => v.diameter > v.drill)).default([]),
   deleteLineIds:z.array(z.string().min(1)).default([]),
   addLines:z.array(z.object({net:z.string().min(1),layer:layerId,start:point,end:point,
     width:mm.refine(v => v > 0)}).strict()).default([]),
@@ -70,8 +74,24 @@ async function invokeActive(eda, args) {
       }
       guard(await info());
     }
+    const vias = eda.pcb_PrimitiveVia, deletedViasMil = [], createdViaIds = [];
+    const viaChanges = args.deleteViaIds.length || args.addVias.length;
+    if (args.deleteViaIds.length) {
+      const byId = new Map((await vias.getAll()).map(v => [v.primitiveId,v]));
+      for (const id of args.deleteViaIds) {
+        const v = byId.get(id);
+        if (!v || v.primitiveLock || !args.allowedNets.includes(v.net)) throw Error('DELETE_TARGET_REJECTED');
+        const {net,x,y,holeDiameter,diameter,viaType,designRuleBlindViaName} = v;
+        deletedViasMil.push({net,x,y,holeDiameter,diameter,viaType,designRuleBlindViaName});
+        byId.delete(id);
+      }
+      guard(await info());
+    }
     const doc = eda.pcb_Document;
-    const affectedLayers = [...new Set([...deletedLinesMil,...args.addLines].map(l => l.layer))].sort((a,b) => a-b);
+    const affectedLayers = viaChanges ? [...new Set(args.allowedLayers)].sort((a,b) => a-b) :
+      [...new Set([...deletedLinesMil,...args.addLines].map(l => l.layer))].sort((a,b) => a-b);
+    if (viaChanges && ['beginCommandGroup','commitCommandGroup','rollbackCommandGroup']
+      .some(k => typeof doc?.[k] !== 'function')) throw Error('COMMAND_GROUP_UNSUPPORTED');
     if (args.rebuildPours && (typeof eda.pcb_PrimitivePour?.rebuildCopperRegionsByLayer !== 'function' ||
         ['beginCommandGroup','commitCommandGroup','rollbackCommandGroup'].some(k => typeof doc?.[k] !== 'function')))
       throw Error('POUR_REBUILD_UNSUPPORTED');
@@ -85,6 +105,17 @@ async function invokeActive(eda, args) {
       if (args.deleteLineIds.length) {
         guard(await info());
         if (await lines.delete(args.deleteLineIds) === false) throw Error('DELETE_FAILED');
+      }
+      if (args.deleteViaIds.length) {
+        guard(await info());
+        if (await vias.delete(args.deleteViaIds) === false) throw Error('DELETE_FAILED');
+      }
+      for (const v of args.addVias) {
+        guard(await info());
+        const via = await vias.create(v.net,v.xMil,v.yMil,v.drillMil,v.diameterMil,0,null,null,false);
+        const id = via?.primitiveId ?? via?.getState_PrimitiveId?.();
+        if (!id) throw Error('CREATE_FAILED');
+        createdViaIds.push(id);
       }
       for (const l of args.addLines) {
         guard(await info());
@@ -121,11 +152,13 @@ async function invokeActive(eda, args) {
     }
     guard(await info());
     return {documentUuid:start.uuid,deletedCount:args.deleteLineIds.length,createdLineIds,
+      ...(viaChanges ? {deletedViaCount:args.deleteViaIds.length,createdViaIds,deletedViasMil} : {}),
       deletedLinesMil,commandGroupId:groupId ?? null,saved:args.save,
       ...(args.rebuildPours ? {rebuiltPourLayers:affectedLayers,rebuiltPouredCount} : {})};
   }
   if (args.mode === 'undoPatch') {
     const {createdLineIds:ids,deletedLinesMil:deleted} = args;
+    const {createdViaIds:viaIds = [],deletedViasMil:oldVias = []} = args;
     const native = typeof eda.pcb_Document?.undoLastCommandGroup === 'function';
     const layers = Array.isArray(args.rebuiltPourLayers) ? args.rebuiltPourLayers : [];
     if (layers.length && (!native || typeof eda.pcb_PrimitivePour?.rebuildCopperRegionsByLayer !== 'function'))
@@ -133,12 +166,26 @@ async function invokeActive(eda, args) {
     if (native) {
       if (await eda.pcb_Document.undoLastCommandGroup() === false) throw Error('UNDO_FAILED');
     } else {
-      if (!Array.isArray(ids) || !Array.isArray(deleted) || !(ids.length || deleted.length) ||
+      if (!Array.isArray(ids) || !Array.isArray(deleted) || !Array.isArray(viaIds) || !Array.isArray(oldVias) ||
+          !(ids.length || deleted.length || viaIds.length || oldVias.length) ||
+          viaIds.some(id => typeof id !== 'string' || !id) ||
+          oldVias.some(v => !v?.net || ![v.x,v.y,v.holeDiameter,v.diameter].every(Number.isFinite) ||
+            !(v.diameter > v.holeDiameter && v.holeDiameter > 0)) ||
           ids.some(id => typeof id !== 'string' || !id) ||
           deleted.some(l => !l?.net || !Number.isInteger(l.layer) || !(l.lineWidth > 0) ||
             ![l.startX,l.startY,l.endX,l.endY,l.lineWidth].every(Number.isFinite))) throw Error('UNDO_UNSUPPORTED');
       const lines = eda.pcb_PrimitiveLine;
       if (ids.length && await lines.delete(ids) === false) throw Error('DELETE_FAILED');
+      const vias = eda.pcb_PrimitiveVia;
+      if (viaIds.length) {
+        guard(await info());
+        if (await vias.delete(viaIds) === false) throw Error('DELETE_FAILED');
+      }
+      for (const v of oldVias) {
+        guard(await info());
+        if (!await vias.create(v.net,v.x,v.y,v.holeDiameter,v.diameter,v.viaType ?? 0,
+          v.designRuleBlindViaName ?? null,null,false)) throw Error('CREATE_FAILED');
+      }
       for (const l of deleted) {
         guard(await info());
         const line = await lines.create(l.net,l.layer,l.startX,l.startY,l.endX,l.endY,l.lineWidth,false);
@@ -247,20 +294,24 @@ export function officialCli(runCommand = execute) {
     async applyTrackPatch(sessionId,documentUuid,patch) {
       id.parse(documentUuid);
       const data = patchSchema.parse(patch);
-      if (!(data.deleteLineIds.length || data.addLines.length) ||
+      const viaChanges = data.deleteViaIds.length || data.addVias.length;
+      if (!(data.deleteLineIds.length || data.addLines.length || viaChanges) ||
+          (viaChanges && !data.allowViaChanges) || data.addVias.some(v => !data.allowedNets.includes(v.net)) ||
           data.addLines.some(l => !data.allowedNets.includes(l.net) || !data.allowedLayers.includes(l.layer) ||
             (l.start[0] === l.end[0] && l.start[1] === l.end[1]))) throw Error('PATCH_OUT_OF_SCOPE');
       const addLines = data.addLines.map(({net,layer,start,end,width}) => ({net,layer,
         startXMil:start[0]/0.0254,startYMil:start[1]/0.0254,endXMil:end[0]/0.0254,endYMil:end[1]/0.0254,
         widthMil:width/0.0254}));
-      const result = await invoke(sessionId,{documentUuid,mode:'patchTracks',...data,addLines});
+      const addVias = data.addVias.map(({net,x,y,drill,diameter}) => ({net,xMil:x/0.0254,yMil:y/0.0254,
+        drillMil:drill/0.0254,diameterMil:diameter/0.0254}));
+      const result = await invoke(sessionId,{documentUuid,mode:'patchTracks',...data,addLines,addVias});
       if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
       return result;
     },
     async undoTrackPatch(sessionId,documentUuid,patchResult = {}) {
       id.parse(documentUuid);
-      const {createdLineIds,deletedLinesMil} = patchResult;
-      const result = await invoke(sessionId,{documentUuid,mode:'undoPatch',createdLineIds,deletedLinesMil,
+      const {createdLineIds,deletedLinesMil,createdViaIds,deletedViasMil} = patchResult;
+      const result = await invoke(sessionId,{documentUuid,mode:'undoPatch',createdLineIds,deletedLinesMil,createdViaIds,deletedViasMil,
         rebuiltPourLayers:patchResult.rebuiltPourLayers});
       if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
       return result;

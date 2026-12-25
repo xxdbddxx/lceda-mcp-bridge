@@ -284,3 +284,36 @@ test('native pour rebuild runs again after track undo or commit rollback', async
     assert.deepEqual(calls.at(-1),['rollback','g']);
   }
 });
+
+test('compound patch gates via changes, checks targets and restores native drill order', async () => {
+  const {cli,eda,calls} = trackEditor();
+  const v = {net:'A',x:2.54,y:-1.27,drill:.3048,diameter:.6096};
+  const input = {...patch,allowedLayers:[2,1,2],deleteViaIds:['v'],addVias:[v],allowViaChanges:true};
+  for (const extra of [{allowViaChanges:false},{addVias:[{...v,net:'B'}]}])
+    await assert.rejects(mock(assert.fail).applyTrackPatch('s','d',{...input,...extra}),/PATCH_OUT_OF_SCOPE/);
+  const old = {primitiveId:'v',net:'A',x:7,y:8,holeDiameter:10,diameter:22,viaType:0,designRuleBlindViaName:null};
+  eda.pcb_PrimitiveVia = {getAll:async () => [old],
+    delete:async ids => calls.push(['deleteVia',ids]),
+    create:async (...args) => { calls.push(['via',...args]); return {primitiveId:'newVia'}; }};
+  Object.assign(eda.pcb_Document,{beginCommandGroup:async () => { calls.push(['begin']); return {groupId:'g'}; },
+    commitCommandGroup:async () => calls.push(['commit']),rollbackCommandGroup:async () => calls.push(['rollback'])});
+  for (const extra of [{primitiveLock:true},{net:'B'},{primitiveId:'other'}]) {
+    eda.pcb_PrimitiveVia.getAll = async () => [{...old,...extra}];
+    await assert.rejects(cli.applyTrackPatch('s','d',input),/DELETE_TARGET_REJECTED/);
+  }
+  assert.deepEqual(calls,[]);
+  eda.pcb_PrimitiveVia.getAll = async () => [old];
+  eda.pcb_PrimitivePour = {rebuildCopperRegionsByLayer:async layers => { calls.push(['pour',layers]); return []; }};
+  const rebuilt = await cli.applyTrackPatch('s','d',{...input,rebuildPours:true});
+  assert.deepEqual(rebuilt.rebuiltPourLayers,[1,2]);
+  assert.deepEqual(calls.map(c => c[0]),['begin','delete','deleteVia','via','create','pour','commit']);
+  assert.deepEqual(calls[3],['via','A',100,-50,.3048/.0254,.6096/.0254,0,null,null,false]);
+  const result = await cli.applyTrackPatch('s','d',input);
+  assert.equal(result.deletedViaCount,1);
+  calls.length = 0;
+  await cli.undoTrackPatch('s','d',result);
+  assert.deepEqual(calls.slice(0,3),[['delete',['new']],['deleteVia',['newVia']],['via','A',7,8,10,22,0,null,null,false]]);
+  eda.pcb_PrimitiveLine.create = async () => null;
+  await assert.rejects(cli.applyTrackPatch('s','d',input),/CREATE_FAILED/);
+  assert.deepEqual(calls.at(-1),['rollback']);
+});
