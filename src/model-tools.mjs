@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
+import { analyzePhysics, physicsOptions } from './core/physics.mjs';
 import { evaluateRules, ruleIds } from './core/rules.mjs';
 import { planTrackRepairs } from './core/repair.mjs';
 import { executeTrackEdit,throughVia } from './core/edit-executor.mjs';
@@ -135,6 +136,9 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   function coverageSummary({complete,unknownReasons,opaquePrimitives}) {
     return {complete,unknownReasons,opaqueCount:opaquePrimitives.length};
   }
+  register('pcb_model_physics','核算冻结模型的阻抗和载流，检查回流连续性及去耦回路。',
+    {handle:page.handle,documentUuid:page.documentUuid,...physicsOptions.shape},
+    args => analyzePhysics(frozen(args),args));
   register('pcb_model_page','按句柄和文档 UUID 分页读取冻结的模型，不会自动刷新。注意原始几何单位 mil。',
     {...page,section:z.enum(sections)},args => modelPage(frozen(args),args));
   register('pcb_model_topology','分析冻结快照的网络连通性与覆盖缺口，按网名和状态分页。',

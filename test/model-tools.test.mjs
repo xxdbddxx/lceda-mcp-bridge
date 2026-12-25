@@ -21,6 +21,23 @@ function setup() {
     return JSON.parse(value.content[0].text);
   }};
 }
+test('physics reads only the bound frozen snapshot and forwards analysis options',async () => {
+  const {raw,call} = setup();
+  raw.board.lines = ['A','B'].map((net,i) => ({primitiveId:net,net,layer:1,lineWidth:10,
+    startX:0,endX:100,startY:i*20,endY:i*20,primitiveLock:false}));
+  raw.board.stackup = {unit:'um',layers:[1,100,2].map((layerId,zIndex) => ({layerId,zIndex,
+    ...(zIndex === 1 ? {kind:'dielectric',thickness:200,permittivity:4.5} : {kind:'copper',thickness:35})}))};
+  const {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  raw.board.lines = [];
+  const run = args => call('pcb_model_physics',{...doc,handle,...args});
+  const r = await run({tempRiseC:20,differentialPairs:[{posNet:'A',negNet:'B',targetOhms:90}]});
+  assert.equal(r.schema,'lceda.physics/v1');
+  assert.equal(r.currentCapacity[0].tempRiseC,20);
+  assert.equal(r.differentialPairs[0].targetOhms,90);
+  assert.equal((await run({nets:['B']})).singleEnded.length,1);
+  await assert.rejects(run({documentUuid:'other'}),/MISMATCHED/);
+});
+
 test('edit plans survive recapture, enforce scope and compare native DRC baselines', async () => {
   const {raw,cli,call} = setup();
   const line = (primitiveId,startX,startY,endX,endY,net = 'A') =>
