@@ -1,4 +1,4 @@
-import { analyzeTopology, pathPointsMil, padShape, pointInComplexPolygon, arcPoints } from './topology.mjs';
+import { analyzeTopology, orderedCopperLayers, viaCopperLayers, pathPointsMil, padShape, pointInComplexPolygon, arcPoints } from './topology.mjs';
 import { evaluateRules } from './rules.mjs';
 
 const dist = ([x,y],[u,v]) => Math.hypot(x-u,y-v);
@@ -144,7 +144,7 @@ function rawPoints(p) {
   return [];
 }
 
-function obstacleIndex(model,multi,deleted) {
+function obstacleIndex(model,multi,deleted,ordered) {
   const buckets = new Map(), large = [];
   function cells([x,y,u,v],visit) {
     const a = Math.floor(x/2), b = Math.floor(y/2), w = Math.floor(u/2)-a, h = Math.floor(v/2)-b;
@@ -170,7 +170,10 @@ function obstacleIndex(model,multi,deleted) {
   for (const p of model.pads) insert(p.layer === multi ? null : p.layer,p.net,padObstacle(p));
   for (const v of model.vias) {
     const center = [v.x,v.y], r = v.diameter/2;
-    insert(null,v.net,{bounds:box(center,center,r),distance:l => pointDistance(center,l)-r});
+    const layers = viaCopperLayers(v,ordered,model.designRules?.blindViaSpans);
+    const obstacle = {bounds:box(center,center,r),distance:l => pointDistance(center,l)-r};
+    // Unresolved spans remain obstacles on every layer.
+    for (const layer of layers.length && layers !== ordered ? layers : [null]) insert(layer,v.net,obstacle);
   }
   for (const kind of ['polylines','regions','fills','arcs']) for (const p of model.rawMil[kind]) {
     const region = kind === 'regions', outline = kind === 'polylines' && p.layer === 11;
@@ -348,7 +351,9 @@ function breakLoop(current,orig,cycles,baseCount,opts,tol) {
 export function planTrackRepairs(model,options = {}) {
   if (model?.schema !== 'lceda.board/v1') throw Error('INVALID_BOARD_MODEL');
   if (!plain(options)) invalid();
-  const {repairNeckdowns = false,allowedNets,clearanceMm = 0.2,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
+  const baseline = model.designRules?.defaultClearanceMm;
+  const fallback = options.ruleOptions?.minClearanceMm === undefined && positive(baseline) ? baseline : .2;
+  const {repairNeckdowns = false,allowedNets,clearanceMm = fallback,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
   if (typeof repairNeckdowns !== 'boolean' || !positive(searchMarginMm) || !positive(gridStepMm) || !plain(ruleOptions) || !Number.isFinite(clearanceMm) || clearanceMm <= 0 ||
       !Number.isFinite(chamferMm) || chamferMm < 0 || chamferMm > (ruleOptions.maxChamferMm ?? 0.4) ||
       (allowedNets !== undefined && (!Array.isArray(allowedNets) ||
@@ -366,7 +371,7 @@ export function planTrackRepairs(model,options = {}) {
     (!allowedNets || allowedNets.includes(f.net))).sort((a,b) => (b.ruleId === loopRule)-(a.ruleId === loopRule));
   const byId = new Map(model.lines.map(l => [l.id,l]));
   const proposals = [], skipped = [], deleted = new Set();
-  const slices = sliceIndex(model,topology), index = obstacleIndex(model,multiLayerId,deleted);
+  const slices = sliceIndex(model,topology), index = obstacleIndex(model,multiLayerId,deleted,orderedCopperLayers(model,topology.copperLayerIds));
   const pours = new Set(model.rawMil.pours.map(p => p.layer));
   let next = 0;
   function withId(l) {

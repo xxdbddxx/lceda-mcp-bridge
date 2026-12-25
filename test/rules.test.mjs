@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { boardModel } from '../src/core/board.mjs';
 import { analyzeTopology } from '../src/core/topology.mjs';
+import { planTrackRepairs } from '../src/core/repair.mjs';
 import { evaluateRules } from '../src/core/rules.mjs';
 
 const native = {copperLayerIds:[2,1]};
@@ -316,4 +317,36 @@ test('rounded, regular and concave pads use their actual areas and copper bounda
     near(clearance[0].evidence.actualClearanceMm,.1);
     assert.deepEqual(hits('NET_CLEARANCE_VIOLATION',{pads,vias:vias.slice(1)},{minClearanceMm:.09}),[]);
   }
+});
+
+test('blind copper clearance and SMD checks use only traversed layers',() => {
+  const copperLayerIds = [1,2,15,16];
+  const b = {copperLayers:4,copperLayerIds,designRules:{blindViaSpans:{'L1-L15':[1,15]}},
+    vias:[{...via('v'),viaType:1,designRuleBlindViaName:'L1-L15'}],
+    pads:copperLayerIds.map(id => ({...pad('p'+id,undefined,id),net:'B'}))};
+  for (const rule of ['NET_CLEARANCE_VIOLATION','VIA_IN_SMD_PAD'])
+    assert.deepEqual(hits(rule,b,{copperLayerIds}).map(f => f.layer),[1,15]);
+});
+
+test('native spacing, drill and width baselines respect explicit overrides',() => {
+  const designRules = {defaultClearanceMm:.32,defaultDrillClearanceMm:.4,
+    defaultTrackWidthMm:{min:.1},netTrackWidthsMm:{N:{min:.4}}};
+  const b = {designRules,lines:[track('a','N',0),track('b','B',.45)]};
+  const gap = 'NET_CLEARANCE_VIOLATION', width = 'EXCESSIVE_NECKDOWN_LENGTH';
+  assert.equal(hits(gap,b).length,1);
+  assert.equal(hits(gap,b,{minClearanceMm:.1}).length,0);
+  assert.equal(hits(width,b).length,1);
+  assert.equal(hits(width,b,{minNetWidthsMm:{N:.1}}).length,0);
+  const holes = {designRules,vias:[via('a'),{...via('b',.45),net:'B'}]};
+  assert.equal(hits('CLOSE_DRILL_HOLES',holes).length,1);
+  assert.equal(hits('CLOSE_DRILL_HOLES',holes,{minDrillClearanceMm:.2}).length,0);
+  designRules.defaultClearanceMm = .11;
+  assert.equal(planTrackRepairs(model(b)).clearanceMm,.11);
+  assert.equal(planTrackRepairs(model(b),{clearanceMm:.23}).clearanceMm,.23);
+  assert.equal(planTrackRepairs(model(b),{ruleOptions:{minClearanceMm:.3}}).clearanceMm,.2);
+  designRules.netClearancesMm = {B:.4};
+  assert.equal(hits(gap,b).length,1);
+  assert.equal(hits(gap,b,{netClearancesMm:{B:.15}}).length,0);
+  designRules.netPairClearancesMm = {'["N","B"]':.5};
+  assert.equal(hits(gap,b,{netClearancesMm:{B:.15}}).length,1);
 });

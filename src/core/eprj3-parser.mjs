@@ -128,6 +128,47 @@ export function parseEpcb2ToBoard(text,options = {}) {
   return buildBoard(parseEprj3Log(text).documents,options.documentUuid,precision);
 }
 
+// Project rules store mil even when the editor displays mm. Convert radii to diameters here.
+function offlineRules(r) {
+  const Spacing = {}, Physics = {};
+  for (const {id,payload:{ruleContext:c,ruleState}} of r.RULE) {
+    const [,type,name] = tuple(id);
+    if (!c || !name) continue;
+    const put = (group,key,data) => {
+      group[key] ??= Object.create(null);
+      group[key][name] = {isSetDefault:ruleState === 'DEFAULT',unit:'mil',...data};
+    };
+    if (type === 'SAFE') put(Spacing,'Safe Spacing',{tables:{1:c.safeSpacing?.[0]}});
+    if (type === 'OTHER') put(Spacing,'Other Spacing',{form:{hole2Hole:c.holeClearance}});
+    if (type === 'TRACK') {
+      const t = c.track?.content?.[0];
+      put(Physics,'Track',{form:{data:{1:{minValue:t?.stroMin,defaultValue:t?.stroDef,maxValue:t?.stroMax}}}});
+    }
+    if (type === 'RADIUS') {
+      const form = {};
+      for (const [suffix,prefix] of [['Min','min'],['Default','def'],['Max','max']]) {
+        form['viaInnerdiameter'+suffix] = 2*c[prefix+'Inner'];
+        form['viaOuterdiameter'+suffix] = 2*c[prefix+'Radius'];
+      }
+      put(Physics,'Via Size',{form});
+    }
+    if (type === 'BLIND') put(Physics,'Blind/Buried Via',{table:c.blinds?.content});
+  }
+  const classes = new Map(), netRules = [];
+  for (const {id,payload:p} of r.RULE_SELECTOR ?? []) {
+    const [type,name] = tuple(id)[1] ?? [];
+    if (!name) continue;
+    const rules = p.ruleKeyValue ?? {};
+    if (type === 'NET') netRules.push({...rules,type:'net',name,parent:p.parent});
+    if (type === 'NET_CLASS' || type === 'NETCLASS') classes.set(name,rules);
+  }
+  for (const net of netRules) {
+    const parent = Array.isArray(net.parent) ? net.parent.at(-1) : net.parent;
+    net.inherited = classes.get(parent);
+  }
+  return {ruleConfig:{name:r.RULE_TEMPLATE?.[0]?.payload.name,config:{Spacing,Physics}},netRules};
+}
+
 function buildBoard(documents,documentUuid,precision) {
   const boards = documents.filter(d => d.docType === 'PCB' && (documentUuid === undefined || d.uuid === documentUuid));
   if (!boards.length) throw Error('PCB_DOCUMENT_NOT_FOUND');
@@ -141,8 +182,19 @@ function buildBoard(documents,documentUuid,precision) {
   const lines = (r.LINE ?? []).map(({id,payload:p}) => ({...p,...base(id,p),lineWidth:p.width}));
   const vias = (r.VIA ?? []).map(({id,payload:p}) => ({...base(id,p),x:p.centerX,y:p.centerY,
     diameter:p.viaDiameter,holeDiameter:p.holeDiameter,designRuleBlindViaName:p.ruleName || undefined,
-    viaType:({NORMAL:0,SUTURE:1,BLIND:2})[p.viaType] ?? p.viaType}));
+    viaType:({NORMAL:0,VIA:0,BLIND:1,SUTURE:2})[p.viaType] ?? p.viaType}));
   const board = {rawUnits:'mil',copperLayers:copperLayerIds.length,copperLayerIds,lines,vias,pads};
+  if (r.LAYER_PHYS) {
+    const names = new Map(r.LAYER.map(({payload:p}) => [p.layerId,p]));
+    const layers = r.LAYER_PHYS.map(({id,payload}) => {
+      const layerId = tuple(id)[1], {layerName,layerType} = names.get(layerId) ?? {};
+      const kind = copperLayerIds.includes(layerId) ? 'copper' :
+        ['SUBSTRATE','PREPREG','CORE'].includes(layerType) ? 'dielectric' : 'other';
+      return {...payload,layerId,layerName,layerType,kind};
+    }).sort((a,b) => a.zIndex-b.zIndex || a.layerId-b.layerId);
+    board.stackup = {unit:'mil',layers,totalThickness:layers.reduce((s,l) => s+Math.max(0,l.thickness ?? 0),0)};
+  }
+  if (r.RULE) board.designRulesRaw = offlineRules(r);
   for (const [type,key] of Object.entries({ARC:'arcs',POLY:'polylines',POUR:'pours',FILL:'fills',REGION:'regions'})) {
     board[key] = (r[type] ?? []).map(({id,payload:p}) => ({...p,...base(id,p),net:netOf(p) || null,
       ...(p.width != null && {lineWidth:p.width}),

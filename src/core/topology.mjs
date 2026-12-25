@@ -300,9 +300,25 @@ function validate(model) {
   }
 }
 
+export function orderedCopperLayers(model,ids) {
+  const physical = model.stackup?.layers.filter(l => l.kind === 'copper')
+    .toSorted((a,b) => a.zIndex-b.zIndex || a.layerId-b.layerId).map(l => l.layerId);
+  if (physical) return physical.filter(id => ids.includes(id));
+  return numeric(ids).sort((a,b) => (a === 2)-(b === 2));
+}
+
+export function viaCopperLayers(via,ordered,spans) {
+  if (via.viaType !== 1 && !via.blindRule) return ordered;
+  const pair = via.blindRule && spans?.[via.blindRule];
+  if (!Array.isArray(pair) || pair.length !== 2) return [];
+  const [a,b] = pair.map(id => ordered.indexOf(id));
+  return a < 0 || b < 0 || a === b ? [] : ordered.slice(Math.min(a,b),Math.max(a,b)+1);
+}
+
 export function analyzeTopology(model, options = {}) {
   validate(model);
-  const {copperLayerIds:ids = model.copperLayerIds,multiLayerId = 12,toleranceMm = 1e-4} = options;
+  const stackIds = model.stackup?.layers.filter(l => l.kind === 'copper').map(l => l.layerId);
+  const {copperLayerIds:ids = model.copperLayerIds ?? (stackIds?.length ? stackIds : undefined),multiLayerId = 12,toleranceMm = 1e-4} = options;
   const native = ids !== undefined;
   if ((native && !layerTable(ids)) ||
       !layerId(multiLayerId) || !Number.isFinite(toleranceMm) || toleranceMm < 0) {
@@ -312,6 +328,7 @@ export function analyzeTopology(model, options = {}) {
     Array.from({length:model.copperLayers},(_,i) => i < 2 ? i+1 : i+13);
   const layerSource = native ? 'native-layer-table' : 'inferred-from-copperLayers';
   const copper = new Set(copperLayerIds);
+  const ordered = orderedCopperLayers(model,copperLayerIds);
   const undeclared = new Set(model.undeclaredNets);
   const index = new Map([...model.nets].sort().map(name => [name,{
     name, declared:!undeclared.has(name), componentIds:[], padIds:[], standalonePadIds:[],
@@ -359,9 +376,10 @@ export function analyzeTopology(model, options = {}) {
     if (!net) anomalies.unassignedVias.push(id);
     const row = index.get(net);
     row?.viaIds.push(id);
-    const through = v.viaType === 0 && v.blindRule === null;
-    if (!through) opaque('via',id,net,null,'BLIND_VIA_SPAN_UNKNOWN');
-    row?.nodes.push({id,x:v.x,y:v.y,radius:v.diameter/2,layers:through ? copperLayerIds : []});
+    const layers = viaCopperLayers(v,ordered,model.designRules?.blindViaSpans);
+    if (!layers.length) opaque('via',id,net,null,model.designRules || model.stackup ?
+      'BLIND_OR_BURIED_VIA_SPAN_UNKNOWN' : 'BLIND_VIA_SPAN_UNKNOWN');
+    row?.nodes.push({id,x:v.x,y:v.y,radius:v.diameter/2,layers});
   }
   for (const line of byId(model.lines)) {
     const {id,net,layer} = line;

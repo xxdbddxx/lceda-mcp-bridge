@@ -166,6 +166,13 @@ async function invokeActive(eda, args) {
       violations:Array.isArray(res?.violations) ? res.violations : []};
   }
   const board = { rawUnits: 'mil', copperLayers: await eda.pcb_Layer.getTheNumberOfCopperLayers() };
+  if (typeof eda.pcb_Layer?.getStackup === 'function') board.stackup = await eda.pcb_Layer.getStackup();
+  const drc = eda.pcb_Drc;
+  if (typeof drc?.getCurrentRuleConfiguration === 'function') board.designRulesRaw = {
+    ruleConfig:await drc.getCurrentRuleConfiguration(),
+    netRules:typeof drc.getNetRules === 'function' ? await drc.getNetRules() : [],
+    netByNetRules:typeof drc.getNetByNetRules === 'function' ? await drc.getNetByNetRules() : null,
+  };
   if (typeof eda.pcb_Layer.getAllLayers === 'function') {
     const layers = await eda.pcb_Layer.getAllLayers();
     const ids = layers.filter(l => l && l.layerStatus !== 0 && (l.type === 'SIGNAL' || l.type === 'PLANE') &&

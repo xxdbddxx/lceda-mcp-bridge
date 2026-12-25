@@ -1,4 +1,4 @@
-import { analyzeTopology, padShape, pointInComplexPolygon } from './topology.mjs';
+import { analyzeTopology, orderedCopperLayers, viaCopperLayers, padShape, pointInComplexPolygon } from './topology.mjs';
 
 export const ruleIds = ['LONG_DIAGONAL_TRUNK','SHORT_SEGMENT_STAIRCASE','REDUNDANT_DETOUR','VIA_IN_SMD_PAD',
   'SAME_NET_REDUNDANT_LOOP','CLOSE_DRILL_HOLES','NET_CLEARANCE_VIOLATION','EXCESSIVE_NECKDOWN_LENGTH'];
@@ -18,10 +18,11 @@ const above = (a,b) => a-b > 8*Number.EPSILON*Math.max(1,a,b);
 
 function settings(model,options) {
   if (!plain(options)) invalid();
+  const native = model?.designRules ?? {};
   const {maxChamferMm = 0.4,staircaseMinSegments = 3,staircaseMaxSegmentMm = 0.4,
     detourMinExcessMm = 0.2,exceptions = {},topologyResult,copperLayerIds,multiLayerId = 12,
-    toleranceMm = 1e-4,minDrillClearanceMm = .25,sameNetMinDrillClearanceMm = .2,
-    minClearanceMm = .15,netClearancesMm = {},maxNeckdownLengthMm = 1.5,neckdownRatio = 1.8,
+    toleranceMm = 1e-4,minDrillClearanceMm = positive(native.defaultDrillClearanceMm) ? native.defaultDrillClearanceMm : .25,sameNetMinDrillClearanceMm = .2,
+    minClearanceMm = positive(native.defaultClearanceMm) ? native.defaultClearanceMm : .15,netClearancesMm = {},maxNeckdownLengthMm = 1.5,neckdownRatio = 1.8,
     minNetWidthsMm = {}} = options;
   if (![minDrillClearanceMm,sameNetMinDrillClearanceMm,minClearanceMm].every(n => Number.isFinite(n) && n >= 0) ||
       !positive(maxNeckdownLengthMm) || !positive(neckdownRatio) || neckdownRatio <= 1 ||
@@ -42,10 +43,17 @@ function settings(model,options) {
   const nets = ids('exemptNets'), pads = ids('thermalPadIds'), vias = ids('exemptViaIds');
   if (topologyResult !== undefined && (topologyResult?.schema !== 'lceda.topology/v1' ||
       topologyResult.documentUuid !== model?.documentUuid)) invalid();
+  const widths = new Map(), gaps = new Map(), pairs = new Map();
+  for (const [net,w] of Object.entries(native.netTrackWidthsMm ?? {}))
+    if (positive(w?.min) && w.min !== native.defaultTrackWidthMm?.min) widths.set(net,w.min);
+  for (const [net,n] of Object.entries(native.netClearancesMm ?? {})) if (positive(n)) gaps.set(net,n);
+  for (const [key,n] of Object.entries(native.netPairClearancesMm ?? {})) if (positive(n)) pairs.set(key,n);
+  for (const [net,w] of Object.entries(minNetWidthsMm)) widths.set(net,w);
+  for (const [net,n] of Object.entries(netClearancesMm)) gaps.set(net,n);
   const topology = topologyResult ?? analyzeTopology(model,{copperLayerIds,multiLayerId,toleranceMm});
   return {maxChamferMm,staircaseMinSegments,staircaseMaxSegmentMm,detourMinExcessMm,
     minDrillClearanceMm,sameNetMinDrillClearanceMm,minClearanceMm,maxNeckdownLengthMm,neckdownRatio,
-    widths:new Map(Object.entries(minNetWidthsMm)),gaps:new Map(Object.entries(netClearancesMm)),
+    widths,gaps,pairs,legacy:!model.designRules && !model.stackup,ordered:orderedCopperLayers(model,topology.copperLayerIds),spans:native.blindViaSpans,
     nets,pads,vias,topology,multiLayerId,tol:toleranceMm,copper:new Set(topology.copperLayerIds)};
 }
 
@@ -377,10 +385,13 @@ function drill(p) {
 function inspectPairs(lines,pads,vias,opts,record,unknown) {
   const grid = new Map(), large = [], all = [], contacts = new Set();
   const {copper,multiLayerId,tol,minClearanceMm,gaps} = opts;
+  const pairMargin = [...opts.pairs.values()].reduce((a,b) => Math.max(a,b),0);
   const drillMargin = Math.max(opts.minDrillClearanceMm,opts.sameNetMinDrillClearanceMm);
   function inspect(a,b) {
     const p = a.p, q = b.p, sameNet = Boolean(p.net && p.net === q.net);
-    if (p.start && !q.start && p.net === q.net && b.active && (!b.layer || b.layer === p.layer)) {
+    const shared = !b.via || (a.via ? a.layers.some(id => b.layers.includes(id)) :
+      a.layer == null ? b.active : b.layers.includes(a.layer));
+    if (shared && p.start && !q.start && p.net === q.net && b.active && (!b.layer || b.layer === p.layer)) {
       for (const point of [p.start,p.end]) {
         const [x,y] = point;
         if (b.via ? Math.hypot(q.x-x,q.y-y) <= q.diameter/2+tol : q.contains(x,y,tol)) contacts.add(point);
@@ -394,7 +405,7 @@ function inspectPairs(lines,pads,vias,opts,record,unknown) {
         {holeGapMm,centerDistanceMm,requiredGapMm:required,sameNet,overlapping:holeGapMm < 0},
         ((a.via && opts.vias.has(p.id)) || (b.via && opts.vias.has(q.id))) && 'EXEMPT_VIA');
     }
-    if (a.smd && b.via) {
+    if (a.smd && b.via && (shared || !b.active && opts.legacy)) {
       const complex = p.area === null;
       if (p.contains(q.x,q.y,tol+(complex ? q.diameter/2 : 0))) {
         const reason = opts.pads.has(p.id) ? 'THERMAL_PAD_EXEMPTION' : opts.vias.has(q.id) && 'EXEMPT_VIA';
@@ -405,8 +416,9 @@ function inspectPairs(lines,pads,vias,opts,record,unknown) {
             viaDiameterMm:q.diameter,padAreaMm2:p.area},reason,extra,complex ? 'low' : 'high');
       }
     }
-    if (sameNet || !a.active || !b.active || (a.layer && b.layer && a.layer !== b.layer)) return;
-    const required = Math.max(a.clearance,b.clearance);
+    if (!shared || sameNet || !a.active || !b.active || (a.layer && b.layer && a.layer !== b.layer)) return;
+    const pair = opts.pairs.size && opts.pairs.get(JSON.stringify([p.net,q.net].sort()));
+    const required = Math.max(a.clearance,b.clearance,pair ?? 0);
     const actual = gap(shape(p),shape(q));
     if (!above(required,actual)) return;
     const nets = (p.id < q.id ? [p.net,q.net] : [q.net,p.net]).map(n => n ?? null);
@@ -418,18 +430,20 @@ function inspectPairs(lines,pads,vias,opts,record,unknown) {
   }
   function add(p,via = false) {
     const hole = drill(p), layer = via || p.layer === multiLayerId || hole ? null : p.layer;
-    const active = via ? p.viaType === 0 && p.blindRule === null : layer === null || copper.has(layer);
+    const layers = via && viaCopperLayers(p,opts.ordered,opts.spans);
+    const active = via ? layers.length > 0 : layer === null || copper.has(layer);
     if (!active && !hole && !via) return;
     const smd = active && p.holeRawMil === null && layer !== null;
     const clearance = Math.max(minClearanceMm,gaps.get(p.net) ?? 0);
     const padRadius = p.extent ?? (p.area ? Math.hypot(p.shapeRawMil[1],p.shapeRawMil[2] ?? 0)*.0127 : 0);
-    const margin = Math.max((p.width ?? p.diameter ?? 0)/2+clearance,padRadius+clearance,
+    const searchGap = Math.max(clearance,pairMargin);
+    const margin = Math.max((p.width ?? p.diameter ?? 0)/2+searchGap,padRadius+searchGap,
       p.start ? 0 : Math.max(padRadius,(p.diameter ?? 0)/2)+tol,hole ? hole/2+drillMargin : 0);
     const x = p.start?.[0] ?? p.x, y = p.start?.[1] ?? p.y;
     const u = p.end?.[0] ?? x, v = p.end?.[1] ?? y;
     const left = Math.floor((Math.min(x,u)-margin)/2), right = Math.floor((Math.max(x,u)+margin)/2);
     const bottom = Math.floor((Math.min(y,v)-margin)/2), top = Math.floor((Math.max(y,v)+margin)/2);
-    const b = {p,via,smd,active,layer,drill:hole,clearance,left,bottom};
+    const b = {p,via,smd,active,layer,layers,drill:hole,clearance,left,bottom};
     // Emit at the first common cell only. Bound memory for oversized boxes.
     if ((right-left+1)*(top-bottom+1) > 4096 || ![left,right,bottom,top].every(Number.isSafeInteger)) {
       for (const a of all) inspect(a,b);

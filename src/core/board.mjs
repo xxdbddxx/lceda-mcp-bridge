@@ -18,6 +18,10 @@ const opaque = z.array(primitive.passthrough());
 const snapshot = z.object({
   documentUuid: id, nets: z.array(z.string()), components: z.array(component),
   board: geometry.extend({
+    stackup:z.object({unit:z.enum(['mil','mm','um']),layers:z.array(z.object({
+      layerId:layer,zIndex:number,kind:z.string(),
+    }).passthrough())}).passthrough().nullish(),
+    designRules:z.unknown(),designRulesRaw:z.unknown(),
     copperLayerIds:z.array(layer).min(1).optional(),
     lines: z.array(geometry.shape.lines.element.merge(primitive).extend({layer})),
     vias: z.array(geometry.shape.vias.element.merge(primitive)),
@@ -29,6 +33,103 @@ const snapshot = z.object({
 const mm = value => number.parse(value * 0.0254);
 const sortIds = rows => rows.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 const fields = p => ({id:p.primitiveId, net:p.net, locked:p.primitiveLock});
+
+const factor = unit => unit === 'mil' ? .0254 : unit === 'um' ? .001 : 1;
+const positive = n => Number.isFinite(n) && n > 0;
+const sorted = o => Object.fromEntries(Object.keys(o).sort().map(k => [k,o[k]]));
+
+function normalizeStack(stack) {
+  const scale = factor(stack.unit);
+  const layers = stack.layers.map(l => ({
+    layerId:l.layerId,layerName:l.layerName ?? null,layerType:l.layerType ?? null,kind:l.kind,
+    material:l.material ?? null,thicknessMm:number.parse(l.thicknessMm ?? (l.thickness ?? 0)*scale),
+    permittivity:l.permittivity ?? null,lossTangent:l.lossTangent ?? null,zIndex:l.zIndex,
+  })).sort((a,b) => a.zIndex-b.zIndex || a.layerId-b.layerId);
+  const totalThicknessMm = stack.totalThicknessMm ?? (stack.totalThickness == null ?
+    layers.reduce((sum,l) => sum+Math.max(0,l.thicknessMm),0) : stack.totalThickness*scale);
+  return {unit:'mm',totalThicknessMm:number.parse(totalThicknessMm),layers};
+}
+
+function normalizeRules(raw) {
+  const config = raw.ruleConfig ?? raw;
+  const {Spacing = {},Physics = {}} = config.config ?? {};
+  const safe = Spacing['Safe Spacing'], tracks = Physics.Track, vias = Physics['Via Size'];
+  const defaults = group => Object.keys(group ?? {}).sort().map(k => group[k]).find(r => r?.isSetDefault);
+  const value = (r,n) => positive(n) ? n*factor(r?.unit ?? config.unit) : null;
+  function gap(r) {
+    const matrix = r?.tables?.[1]?.content ?? [];
+    const first = matrix[0]?.[0];
+    return value(r,positive(first) ? first : matrix.slice(0,4).flat().filter(positive).sort((a,b) => a-b)[0]);
+  }
+  function width(r) {
+    const t = r?.form?.data?.[1];
+    return t ? {min:value(r,t.minValue),preferred:value(r,t.defaultValue),max:value(r,t.maxValue)} : null;
+  }
+  function size(r) {
+    if (!r?.form) return null;
+    const result = {};
+    for (const suffix of ['Min','Default','Max']) {
+      result['drill'+suffix] = value(r,r.form['viaInnerdiameter'+suffix]);
+      result['diameter'+suffix] = value(r,r.form['viaOuterdiameter'+suffix]);
+    }
+    return result;
+  }
+  const other = defaults(Spacing['Other Spacing']);
+  const defaultClearanceMm = positive(raw.defaultClearanceMm) ? raw.defaultClearanceMm : gap(defaults(safe));
+  const defaultTrackWidthMm = raw.defaultTrackWidthMm ?? width(defaults(tracks));
+  const gaps = Object.assign(Object.create(null),raw.netClearancesMm);
+  const widths = Object.assign(Object.create(null),raw.netTrackWidthsMm);
+  const spans = Object.create(null), pairs = Object.create(null), bindings = Object.assign(Object.create(null),raw.netViaRules);
+  function span(name,a,b) {
+    if (typeof name === 'string' && name && [a,b].every(n => Number.isSafeInteger(n) && n > 0) && a !== b) spans[name] = [a,b];
+  }
+  for (const [name,pair] of Object.entries(raw.blindViaSpans ?? {}))
+    if (Array.isArray(pair) && pair.length === 2) span(name,...pair);
+  for (const rule of Object.values(sorted(Physics['Blind/Buried Via'] ?? {}))) {
+    for (const row of Object.values(rule.table?.content ?? rule.table ?? {}))
+      span(row.name ?? row.ruleName,row.startLayer ?? row.startLayerId ?? row.beginLayer,row.endLayer ?? row.endLayerId);
+  }
+  const fields = {SAFE:'Safe Spacing',TRACK:'Track',RADIUS:'Via Size',BLIND:'Blind/Buried Via'};
+  function selection(row,key) {
+    const name = row?.[fields[key]] ?? row?.[key];
+    return typeof name === 'string' && name && name !== 'default' ? name : undefined;
+  }
+  const members = new Map();
+  for (const group of raw.netRules ?? []) if (group.type === 'netClass')
+    for (const item of group.sub ?? []) {
+      const net = typeof item === 'string' ? {name:item} : item;
+      members.set(net.name,{...net,inherited:group});
+    }
+  for (const net of raw.netRules ?? []) if (net.type === 'net') {
+    const prev = members.get(net.name);
+    members.set(net.name,{...net,inherited:prev ?? net.inherited});
+  }
+  for (const [net,row] of members) {
+    if (!net) continue;
+    const pick = key => selection(row,key) ?? selection(row.inherited,key) ?? selection(row.inherited?.inherited,key);
+    const clearance = gap(safe?.[pick('SAFE')]), track = width(tracks?.[pick('TRACK')]);
+    if (clearance && clearance !== defaultClearanceMm) gaps[net] = clearance;
+    if (track) widths[net] = track;
+    const via = size(vias?.[pick('RADIUS')]), blind = pick('BLIND');
+    if (via || blind) bindings[net] = {...(via && {viaMm:via}),...(blind && {blindRule:blind})};
+  }
+  for (const [key,row] of Object.entries(raw.netByNetRules?.['Safe Spacing'] ?? raw.netPairClearancesMm ?? {})) {
+    let nets = row?.nets ?? [row?.netA ?? row?.net1,row?.netB ?? row?.net2];
+    if (key.startsWith('[')) {
+      try { nets = JSON.parse(key); } catch { continue; }
+    }
+    const rule = row?.ruleName ?? row?.['Safe Spacing'] ?? row?.name ?? row;
+    const n = row?.clearanceMm ?? (positive(rule) ? rule : gap(safe?.[rule]));
+    if (positive(n) && Array.isArray(nets) && nets.length === 2 && nets.every(s => typeof s === 'string' && s))
+      pairs[JSON.stringify(nets.toSorted())] = n;
+  }
+  return {name:config.name ?? null,defaultClearanceMm,
+    defaultDrillClearanceMm:positive(raw.defaultDrillClearanceMm) ? raw.defaultDrillClearanceMm : value(other,other?.form?.hole2Hole),
+    defaultTrackWidthMm,defaultViaMm:raw.defaultViaMm ?? size(defaults(vias)),
+    netClearancesMm:sorted(gaps),netTrackWidthsMm:sorted(widths),blindViaSpans:sorted(spans),
+    ...(Object.keys(pairs).length && {netPairClearancesMm:sorted(pairs)}),
+    ...(Object.keys(bindings).length && {netViaRules:sorted(bindings)})};
+}
 
 export function boardModel(input) {
   const { documentUuid, nets, components, board } = snapshot.parse(input);
@@ -81,6 +182,8 @@ export function boardModel(input) {
   return {
     schema:'lceda.board/v1', units:'mm', documentUuid, copperLayers:board.copperLayers,
     ...(board.copperLayerIds && {copperLayerIds:[...new Set(board.copperLayerIds)].sort((a,b) => a-b)}),
+    ...(board.stackup && {stackup:normalizeStack(board.stackup)}),
+    ...((board.designRules ?? board.designRulesRaw) && {designRules:normalizeRules(board.designRules ?? board.designRulesRaw)}),
     ...(board.poured && {pouredMil:board.poured}),
     nets:[...new Set([...declared,...observed])].sort(),
     undeclaredNets:[...observed].filter(net => !declared.has(net)).sort(),

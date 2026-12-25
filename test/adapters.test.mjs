@@ -97,6 +97,17 @@ test('the fixed editor reader uses separate arguments and catches active-tab cha
   });
   assert.equal((await cli.snapshot('s','d')).board.rawUnits, 'mil');
   assert.equal('poured' in (await cli.snapshot('s','d')).board,false);
+  const legacy = (await cli.snapshot('s','d')).board;
+  assert.ok(!('stackup' in legacy) && !('designRulesRaw' in legacy));
+  const stackup = {unit:'mil',layers:[]}, ruleConfig = {name:'native',config:{}};
+  const netRules = [{type:'net',name:'A'}], netByNetRules = {'Safe Spacing':[]};
+  eda.pcb_Layer.getStackup = async () => stackup;
+  eda.pcb_Drc = {getCurrentRuleConfiguration:async () => ruleConfig};
+  assert.deepEqual((await cli.snapshot('s','d')).board.designRulesRaw,{ruleConfig,netRules:[],netByNetRules:null});
+  Object.assign(eda.pcb_Drc,{getNetRules:async () => netRules,getNetByNetRules:async () => netByNetRules});
+  const current = (await cli.snapshot('s','d')).board;
+  assert.deepEqual(current.stackup,stackup);
+  assert.deepEqual(current.designRulesRaw,{ruleConfig,netRules,netByNetRules});
   const rings = [['R',1,2,3,4,45,1],['CIRCLE',2,3,4],
     ['M',1,2,'ARC',180,3,4,'CARC',-90,5,6,'L',7,8,'Z']];
   eda.pcb_PrimitivePoured = {getAll:async () => [{

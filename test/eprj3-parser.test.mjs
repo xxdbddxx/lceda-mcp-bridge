@@ -200,3 +200,31 @@ test('official PCB1 matches client snapshot, topology and rules',{skip:!existsSy
   assert.deepEqual(actual,expected);
   assert.deepEqual(evaluateRules(m,{topologyResult:actual}),evaluateRules(reference,{topologyResult:expected}));
 });
+
+test('official physical stack and mil rules including via radii',{skip:!existsSync(pcb)},() => {
+  const {model:{stackup:s,designRules:r}} = parseEpcb2ToBoard(readFileSync(pcb,'utf8'));
+  const near = (n,target) => assert.ok(Math.abs(n-target) < .0001,n+' vs '+target);
+  assert.deepEqual(s.layers.filter(l => l.kind === 'copper').map(l => l.layerId),[1,2]);
+  near(s.layers.find(l => l.kind === 'dielectric' && l.material === 'FR4').thicknessMm,1.51);
+  near(s.totalThicknessMm,1.60);
+  near(r.defaultClearanceMm,.102);
+  near(r.defaultDrillClearanceMm,.300);
+  near(r.defaultTrackWidthMm.min,.127);
+  near(r.defaultTrackWidthMm.preferred,.254);
+  near(r.defaultViaMm.drillDefault,.305);
+  near(r.defaultViaMm.diameterDefault,.610);
+});
+
+test('offline via enums and inherited selector bindings',() => {
+  const rule = (type,name,ruleContext) => row('RULE',JSON.stringify(['RULE',type,name]),{ruleContext});
+  const log = head()+layer+rule('TRACK','wide',{track:{content:[{stroMin:20}]}})+
+    rule('BLIND','group',{blinds:{content:[{ruleName:'span',beginLayer:1,endLayerId:15}]}})+
+    row('RULE_SELECTOR','["RULE_SELECTOR",["NET_CLASS","power"]]',{ruleKeyValue:{TRACK:'wide'}})+
+    row('RULE_SELECTOR','["RULE_SELECTOR",["NET","A"]]',{parent:'power',ruleKeyValue:{TRACK:'default'}})+
+    ['BLIND','NORMAL','SUTURE','VIA'].map(viaType => row('VIA',viaType,
+      {centerX:0,centerY:0,viaDiameter:24,holeDiameter:12,viaType,netName:'A'})).join('');
+  const {model:m} = parseEpcb2ToBoard(log);
+  assert.deepEqual(m.vias.map(v => v.viaType),[1,0,2,0]);
+  assert.deepEqual(m.designRules.blindViaSpans.span,[1,15]);
+  assert.equal(m.designRules.netTrackWidthsMm.A.min,.508);
+});

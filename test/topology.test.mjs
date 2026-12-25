@@ -343,3 +343,19 @@ test('rounded corners, regular polygons and rotated reentrant pad edges', () => 
   for (const shape of [['RECT',20,20,101],['NGON',30,65],['POLYGON',[0,0,1,1,2,2]]])
     assert.deepEqual(analyze({pads:[pad('p',0,0,shape)]}).coverage.unknownReasons,['COMPLEX_PAD_SHAPE']);
 });
+
+test('blind vias connect only the inclusive physical span and reject missing endpoints',() => {
+  const ids = [1,15,16,2], board = {copperLayers:4,copperLayerIds:ids,
+    lines:ids.map(id => line('l'+id,0,0,50,0,id)),
+    vias:[{...via('v',0,0),viaType:1,designRuleBlindViaName:'L1-L15'}],
+    designRules:{blindViaSpans:{'L1-L15':[1,15]}}};
+  const result = () => analyze(board,{});
+  assert.equal(result().coverage.complete,true);
+  const connected = () => result().nets[0].connectedComponents.find(c => c.nodeIds.includes('v'));
+  assert.deepEqual(connected().nodeIds,['l1','l15','v']);
+  board.stackup = {unit:'mm',layers:[1,16,15,2].map((layerId,zIndex) => ({layerId,zIndex,kind:'copper'}))};
+  assert.deepEqual(connected().layers,[1,15,16]);
+  board.vias[0].designRuleBlindViaName = 'unknown';
+  assert.deepEqual(connected().layers,[]);
+  assert.deepEqual(result().coverage.unknownReasons,['BLIND_OR_BURIED_VIA_SPAN_UNKNOWN']);
+});
