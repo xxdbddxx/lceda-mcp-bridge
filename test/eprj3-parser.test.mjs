@@ -9,6 +9,46 @@ import { inspectEprj3Project, loadEprj3Project, parseEprj3Log, parseEpcb2ToBoard
 import { boardModel } from '../src/core/board.mjs';
 import { analyzeTopology } from '../src/core/topology.mjs';
 import { evaluateRules } from '../src/core/rules.mjs';
+import { parseEsch2Schematic } from '../src/core/eprj3-parser.mjs';
+import { execFileSync } from 'node:child_process';
+
+test('only final JSON record may omit terminator',() => {
+  const log=head()+layer.slice(0,-2);
+  assert.equal(records(log).LAYER.length,1);
+  assert.throws(() => parseEprj3Log(log+'\n'+layer),/INVALID_EPRJ3_LINE/);
+  assert.equal(parseEsch2Schematic(log),null);
+});
+
+test('multi-sheet mirrored pins, T junction, power labels and device value reach CLI',() => fixture(async (root,put) => {
+  const attr=(parentId,key,value) => row('ATTR',parentId+key,{parentId,key,value});
+  const library=head('d','DEVICE')+row('META','m',{title:'Shunt',attributes:{Symbol:'s',Value:'10mR'}})+
+    head('s','SYMBOL')+row('PIN','a',{partId:'A',x:5,y:2})+attr('a','Pin Number','1')+
+    row('PIN','b',{partId:'B',x:0,y:0})+attr('b','Pin Number','2');
+  const page=(uuid,partId) => head(uuid,'SCH_PAGE')+row('META','m',{title:uuid})+
+    row('COMPONENT','r',{x:10,y:10,rotation:90,isMirror:true,partId})+attr('r','Device','d')+attr('r','Designator','R1');
+  const first=page('P1','A')+row('WIRE','w',{})+row('LINE','l',{startX:8,startY:5,endX:18,endY:5,lineGroup:'w'})+
+    row('LINE','t',{startX:12,startY:5,endX:12,endY:10,lineGroup:'t'})+
+    row('COMPONENT','g',{x:12,y:10,partId:'B'})+attr('g','Symbol','s')+attr('g','Name','GND');
+  const second=page('P2','B')+row('WIRE','w',{})+attr('w','NET','OUT')+
+    row('LINE','l',{startX:10,startY:10,endX:12,endY:10,lineGroup:'w'});
+  const s=parseEsch2Schematic([library,first,second]);
+  assert.deepEqual(s.components,[{designator:'R1',deviceTitle:'Shunt',value:'10mR',convertToPcb:true,
+    pins:[{number:'1',name:'',net:'GND'},{number:'2',name:'',net:'OUT'}]}]);
+  assert.deepEqual(s.nets.map(n => n.name),['GND','OUT']);
+  await put('demo.eprj3','{}');
+  await put('board.epcb2',head()+layer);
+  await put('library.elib2',library);
+  await put('a.esch2',first);
+  await put('b.esch2',second.slice(0,-2));
+  const project=await loadEprj3Project(root);
+  assert.deepEqual(project.schematic,s);
+  assert.deepEqual(project.model.componentValues,{R1:'10mR'});
+  const run=action => JSON.parse(execFileSync(process.execPath,['src/inspect.mjs',action,root,'p']));
+  const output=run('eprj3');
+  assert.equal(output.schematic.componentCount,1);
+  assert.deepEqual(output.circuit,run('circuit'));
+}));
+
 
 const row = (type,id,payload,ticket = 1) => JSON.stringify({type,id,ticket})+'||'+
   (payload === null ? '' : JSON.stringify(payload))+'|\n';

@@ -5,11 +5,120 @@ import { boardModel } from './board.mjs';
 const cmp = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const string = s => typeof s === 'string' && s.length > 0;
 
+function attributes(rows) {
+  const map = new Map();
+  for (const {payload:{parentId,key,value}} of rows.ATTR ?? []) {
+    if (!map.has(parentId)) map.set(parentId,Object.create(null));
+    map.get(parentId)[key] = String(value ?? '').trim();
+  }
+  return id => map.get(id) ?? {};
+}
+
+export function parseEsch2Schematic(input) {
+  const docs = input?.documents ?? (Array.isArray(input) && input[0]?.docType ? input : parseEprj3Log(input).documents);
+  const pages = docs.filter(d => d.docType === 'SCH_PAGE').sort((a,b) => cmp(a.uuid,b.uuid));
+  if (!pages.length) return null;
+  const devices = new Map(), symbols = new Map(), parts = new Map(), pins = new Map(), labels = new Map();
+  for (const {docType,uuid,recordsByType:r} of docs) {
+    if (docType === 'DEVICE') devices.set(uuid,r.META?.[0]?.payload ?? {});
+    if (docType === 'SYMBOL') symbols.set(uuid,{pins:r.PIN ?? [],attr:attributes(r)});
+  }
+  const root = p => {
+    while (p.parent) { p.parent = p.parent.parent ?? p.parent; p = p.parent; }
+    return p;
+  };
+  const join = (a,b) => {
+    a = root(a); b = root(b);
+    if (a !== b) b.parent = a;
+  };
+  const bind = (map,key,p) => {
+    if (map.has(key)) join(map.get(key),p);
+    else map.set(key,p);
+  };
+  const round = x => Math.round(x*1000)/1000;
+  const sheets = pages.map(({uuid,recordsByType:r}) => {
+    const attr = attributes(r), points = [], refs = new Set(), groups = new Map();
+    const point = (x,y,label) => {
+      const p = {x,y};
+      points.push(p);
+      if (label) bind(labels,label,p);
+      return p;
+    };
+    const lines = (r.LINE ?? []).map(({payload:l}) => {
+      const a = point(l.startX,l.startY,attr(l.lineGroup).NET), b = point(l.endX,l.endY);
+      join(a,b);
+      if (l.lineGroup) bind(groups,l.lineGroup,a);
+      return {a,b};
+    });
+    for (const {id,payload:c} of r.COMPONENT ?? []) {
+      const a = attr(id), device = devices.get(a.Device), defaults = device?.attributes ?? {};
+      const symbol = symbols.get(a.Symbol || defaults.Symbol), designator = a.Designator;
+      const convertToPcb = (a['Convert to PCB'] || defaults['Convert to PCB']) !== 'no';
+      const entity = convertToPcb && /^[^\s?]+\d[\w.-]*$/.test(designator ?? '');
+      if (entity) {
+        refs.add(designator);
+        if (!parts.has(designator)) parts.set(designator,{designator,value:'',deviceTitle:'',convertToPcb,pins:[]});
+        const part = parts.get(designator);
+        part.value = a.Value || part.value || String(defaults.Value ?? '').trim();
+        part.deviceTitle ||= device?.title ?? '';
+      }
+      const rad = (c.rotation ?? 0)*Math.PI/180, cos = Math.cos(rad), sin = Math.sin(rad);
+      for (const pin of symbol?.pins ?? []) {
+        const {partId,x,y} = pin.payload;
+        if (c.partId && c.partId !== partId) continue;
+        const mx = c.isMirror ? -x : x;
+        const p = point(round(c.x+mx*cos-y*sin),round(c.y+mx*sin+y*cos),!entity && a.Name);
+        const fields = symbol.attr(pin.id), number = fields['Pin Number'];
+        if (!entity || !number) continue;
+        const key = JSON.stringify([designator,number]);
+        Object.assign(p,{designator,number,name:fields['Pin Name'] ?? ''});
+        bind(pins,key,p);
+      }
+    }
+    // Only endpoints and pin hotspots create junctions, never bare crossings.
+    points.sort((a,b) => a.x-b.x);
+    const eps = .001000001;
+    for (const [i,p] of points.entries()) {
+      for (let j=i+1;j<points.length && points[j].x-p.x<=eps;j++)
+        if (Math.hypot(points[j].x-p.x,points[j].y-p.y)<=eps) join(p,points[j]);
+      for (const {a,b} of lines) {
+        if (p.x<Math.min(a.x,b.x)-eps || p.x>Math.max(a.x,b.x)+eps) continue;
+        const dx=b.x-a.x, dy=b.y-a.y;
+        const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy || 1)));
+        if (Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy)<=eps) join(a,p);
+      }
+    }
+    return {uuid,title:r.META?.[0]?.payload.title ?? '',componentCount:refs.size,netNodeCount:new Set(points.map(root)).size};
+  });
+  const names = new Map(), nets = new Map();
+  for (const name of [...labels.keys()].sort()) {
+    const node = root(labels.get(name));
+    if (!names.has(node)) names.set(node,name);
+  }
+  let index = 0;
+  for (const p of [...pins.values()].sort((a,b) => cmp(a.designator,b.designator) || cmp(a.number,b.number))) {
+    const {designator,number,name} = p, node = root(p);
+    if (!names.has(node)) {
+      let generated;
+      do generated = '$SCH_NET_'+(++index); while (labels.has(generated));
+      names.set(node,generated);
+    }
+    const net = names.get(node);
+    parts.get(designator).pins.push({number,name,net});
+    if (!nets.has(net)) nets.set(net,{name:net,pins:[]});
+    nets.get(net).pins.push({designator,pin:number});
+  }
+  return {schema:'lceda.schematic/v1',sheets,components:[...parts.values()].sort((a,b) => cmp(a.designator,b.designator)),
+    nets:[...nets.values()].sort((a,b) => cmp(a.name,b.name))};
+}
+
+
 function mergeLog(docs,text) {
   let current, client;
   const lines = text.replace(/^\uFEFF/,'').trimEnd().split(/\r?\n/);
-  // The official PCB1 sample omits the final terminator on its last tombstone.
-  if (lines.at(-1).endsWith('}||')) lines[lines.length-1] += '|';
+  // A tombstone ends in || already, but still needs its record terminator.
+  const last = lines.at(-1);
+  if (last.endsWith('}||') || (!last.endsWith('|') && /\}\|\|\{.*\}$/.test(last))) lines[lines.length-1] += '|';
   for (const [i,line] of lines.entries()) {
     if (!line.trim()) continue;
     const invalid = () => { throw Error('INVALID_EPRJ3_LINE '+(i+1)); };
@@ -169,7 +278,7 @@ function offlineRules(r) {
   return {ruleConfig:{name:r.RULE_TEMPLATE?.[0]?.payload.name,config:{Spacing,Physics}},netRules};
 }
 
-function buildBoard(documents,documentUuid,precision) {
+function buildBoard(documents,documentUuid,precision,schematic) {
   const boards = documents.filter(d => d.docType === 'PCB' && (documentUuid === undefined || d.uuid === documentUuid));
   if (!boards.length) throw Error('PCB_DOCUMENT_NOT_FOUND');
   if (boards.length > 1) throw Error('MULTIPLE_PCB_DOCUMENTS');
@@ -184,6 +293,7 @@ function buildBoard(documents,documentUuid,precision) {
     diameter:p.viaDiameter,holeDiameter:p.holeDiameter,designRuleBlindViaName:p.ruleName || undefined,
     viaType:({NORMAL:0,VIA:0,BLIND:1,SUTURE:2})[p.viaType] ?? p.viaType}));
   const board = {rawUnits:'mil',copperLayers:copperLayerIds.length,copperLayerIds,lines,vias,pads};
+  if (schematic) board.componentValues = Object.fromEntries(schematic.components.filter(c => c.value).map(c => [c.designator,c.value]));
   const origins = ['LEFT','CENTER','RIGHT'].flatMap(x => ['TOP','CENTER','BOTTOM'].map(y => x+'_'+y));
   if (r.ATTR) board.attributes = r.ATTR.filter(({payload:p}) => p.key === 'Designator' || [3,4].includes(p.layerId))
     .map(({id,payload:p}) => ({primitiveId:id,parentPrimitiveId:p.parentId,layer:p.layerId,x:p.x,y:p.y,
@@ -288,7 +398,9 @@ export async function loadEprj3Project(projectPath,options = {}) {
       throw Error('PCB_DOCUMENT_NOT_FOUND');
     documentUuid = matches[0].uuid;
   }
-  const board = buildBoard(documents,documentUuid,precision);
+  const schematic = parseEsch2Schematic(documents);
+  const board = buildBoard(documents,documentUuid,precision,schematic);
   return {schema:'lceda.eprj3-project/v1',source:'eprj3-project-folder',...project,
+    schematic,
     documentUuid:board.documentUuid,stats:{logFileCount:project.logFiles.length,...board.stats},model:board.model};
 }

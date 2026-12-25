@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { readFile } from 'node:fs/promises';
+import { readFile, lstat } from 'node:fs/promises';
+import { auditCircuitSemantics } from './core/circuit.mjs';
 import { officialCli } from './adapters/official-cli.mjs';
 import { boardModel, modelPage } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
@@ -20,11 +21,28 @@ async function inspect([action, ...args]) {
     return action === 'summary' ? modelPage(model) : model;
   }
   if (action === 'eprj3-list' && args.length === 1) return inspectEprj3Project(args[0]);
+  if (action === 'circuit' && [1,2].includes(args.length)) {
+    const [target,documentUuid] = args;
+    const stat = await lstat(target).catch(e => {
+      if (e.code !== 'ENOENT' || !documentUuid || /[\\/]|\.(json|eprj3)$/i.test(target)) throw e;
+    });
+    if (!stat) return auditCircuitSemantics(boardModel(await cli.snapshot(...args)));
+    if (stat.isDirectory() || /\.eprj3$/i.test(target)) {
+      const {model,schematic} = await loadEprj3Project(target,{documentUuid});
+      return auditCircuitSemantics(model,{schematic});
+    }
+    const raw = JSON.parse((await readFile(target,'utf8')).replace(/^\uFEFF/,''));
+    const model = raw.schema === 'lceda.board/v1' ? raw : boardModel(raw);
+    if (documentUuid && model.documentUuid !== documentUuid) throw Error('PCB_DOCUMENT_NOT_FOUND');
+    return auditCircuitSemantics(model);
+  }
   if (action === 'eprj3' && [1,2].includes(args.length)) {
     const [target,documentUuid] = args;
-    const {projectName,declaredPcbs,logFiles,stats,model} = await loadEprj3Project(target,documentUuid ? {documentUuid} : {});
+    const {projectName,declaredPcbs,logFiles,stats,model,schematic} = await loadEprj3Project(target,documentUuid ? {documentUuid} : {});
     const topology = analyzeTopology(model);
     return {project:{projectName,declaredPcbs,logFiles,stats},board:modelPage(model),topology,
+      ...(schematic && {schematic:{schema:schematic.schema,sheets:schematic.sheets,componentCount:schematic.components.length,
+        netCount:schematic.nets.length},circuit:auditCircuitSemantics(model,{schematic})}),
       rules:evaluateRules(model,{topologyResult:topology})};
   }
   if (action === 'epcb2' && args.length === 1) {
@@ -41,7 +59,7 @@ async function inspect([action, ...args]) {
     const topology = analyzeTopology(model);
     return {board:modelPage(model),topology,rules:evaluateRules(model,{topologyResult:topology})};
   }
-  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | epcb2 FILE.epcb2 | eprj3 PROJECT_DIR_OR_FILE.eprj3 [PCB_UUID] | eprj3-list PROJECT_DIR_OR_FILE.eprj3 | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID | physics SNAPSHOT.json | physics SID UUID');
+  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | epcb2 FILE.epcb2 | eprj3 PROJECT_DIR_OR_FILE.eprj3 [PCB_UUID] | eprj3-list PROJECT_DIR_OR_FILE.eprj3 | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID | physics SNAPSHOT.json | physics SID UUID | circuit SNAPSHOT_OR_EPRJ3 [PCB_UUID] | circuit SID UUID');
 }
 
 try {

@@ -18,6 +18,7 @@ const opaque = z.array(primitive.passthrough());
 const snapshot = z.object({
   documentUuid: id, nets: z.array(z.string()), components: z.array(component),
   board: geometry.extend({
+    componentValues:z.record(z.string(),z.string()).optional(),
     attributes:opaque.optional(),silkscreen:z.array(z.object({id}).passthrough()).optional(),
     stackup:z.object({unit:z.enum(['mil','mm','um']),layers:z.array(z.object({
       layerId:layer,zIndex:number,kind:z.string(),
@@ -134,6 +135,7 @@ function normalizeRules(raw) {
 
 export function boardModel(input) {
   const { documentUuid, nets, components, board } = snapshot.parse(input);
+  const values = Object.entries(board.componentValues ?? {}).filter(([,v]) => v.trim()).sort(([a],[b]) => a<b ? -1 : 1);
   const owners = new Map();
   const ids = new Set();
   const check = (obj,seen = ids) => {
@@ -191,6 +193,7 @@ export function boardModel(input) {
     .map(o => o.net).filter(n => typeof n === 'string' && n));
   return {
     schema:'lceda.board/v1', units:'mm', documentUuid, copperLayers:board.copperLayers,
+    ...(values.length && {componentValues:Object.fromEntries(values)}),
     ...(board.copperLayerIds && {copperLayerIds:[...new Set(board.copperLayerIds)].sort((a,b) => a-b)}),
     ...(board.stackup && {stackup:normalizeStack(board.stackup)}),
     ...((board.designRules ?? board.designRulesRaw) && {designRules:normalizeRules(board.designRules ?? board.designRulesRaw)}),

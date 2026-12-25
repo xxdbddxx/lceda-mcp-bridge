@@ -103,7 +103,7 @@ test('HTTP/WS 鉴权、串行限制和实际协议往返',async t=>{
 });
 test('真实 MCP stdio 初始化和工具 schema',async()=>{
  const transport=new StdioClientTransport({command:process.execPath,args:[path.join(root,'src/mcp.mjs')],stderr:'pipe'});
- const client=new Client({name:'bridge-test',version:'1.0'});try{await client.connect(transport);const {tools}=await client.listTools();assert.equal(tools.length,41);for(const name of ['pcb_review_capture','pcb_review_compare','eda_cli_status','eda_cli_document','pcb_model_capture','pcb_model_page','pcb_model_topology','pcb_model_rules','pcb_model_physics','pcb_edit_plan_create','pcb_edit_plan_verify','pcb_repair_plan'])assert.equal(tools.find(t=>t.name===name).annotations.readOnlyHint,true);assert.equal(tools.find(t=>t.name==='pcb_track_edit_apply').annotations.readOnlyHint,false);assert.ok(tools.some(t=>t.name==='pcb_move_component'));assert.ok(tools.some(t=>t.name==='pcb_add_region'));const result=await client.callTool({name:'pcb_add_via',arguments:{documentUuid:'x',net:'GND',xMm:0,yMm:0,holeMm:-1,diameterMm:0.6,apply:true}});assert.equal(result.isError,true);}finally{await client.close();}
+ const client=new Client({name:'bridge-test',version:'1.0'});try{await client.connect(transport);const {tools}=await client.listTools();assert.equal(tools.length,42);for(const name of ['pcb_review_capture','pcb_review_compare','eda_cli_status','eda_cli_document','pcb_model_capture','pcb_model_page','pcb_model_topology','pcb_model_rules','pcb_model_physics','pcb_model_circuit','pcb_edit_plan_create','pcb_edit_plan_verify','pcb_repair_plan'])assert.equal(tools.find(t=>t.name===name).annotations.readOnlyHint,true);assert.equal(tools.find(t=>t.name==='pcb_track_edit_apply').annotations.readOnlyHint,false);assert.ok(tools.some(t=>t.name==='pcb_move_component'));assert.ok(tools.some(t=>t.name==='pcb_add_region'));const result=await client.callTool({name:'pcb_add_via',arguments:{documentUuid:'x',net:'GND',xMm:0,yMm:0,holeMm:-1,diameterMm:0.6,apply:true}});assert.equal(result.isError,true);}finally{await client.close();}
 });
 
 test('CLI stdio isolates the model tools and refuses bridge capture',async () => {
@@ -115,9 +115,9 @@ test('CLI stdio isolates the model tools and refuses bridge capture',async () =>
     try {
       await client.connect(transport);
       const {tools} = await client.listTools();
-      assert.equal(tools.length,13);
+      assert.equal(tools.length,14);
       assert.deepEqual(tools.map(t => t.name).sort(),['eda_cli_status','eda_cli_document','pcb_model_capture',
-        'pcb_model_page','pcb_model_topology','pcb_model_rules','pcb_model_physics','pcb_edit_plan_create','pcb_edit_plan_verify',
+        'pcb_model_page','pcb_model_topology','pcb_model_rules','pcb_model_physics','pcb_model_circuit','pcb_edit_plan_create','pcb_edit_plan_verify',
         'pcb_repair_plan','pcb_track_edit_apply','pcb_silkscreen_plan','pcb_silkscreen_apply'].sort());
       const result = await client.callTool({name:'pcb_model_capture',arguments:{source:'bridge',documentUuid:'x'}});
       assert.equal(result.isError,true);

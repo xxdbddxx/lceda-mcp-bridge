@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
 import { analyzeTopology } from './core/topology.mjs';
 import { analyzePhysics, physicsOptions } from './core/physics.mjs';
+import { auditCircuitSemantics, circuitOptions } from './core/circuit.mjs';
 import { evaluateRules, ruleIds } from './core/rules.mjs';
 import { planTrackRepairs } from './core/repair.mjs';
 import { executeTrackEdit,throughVia } from './core/edit-executor.mjs';
@@ -169,6 +170,9 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   function coverageSummary({complete,unknownReasons,opaquePrimitives}) {
     return {complete,unknownReasons,opaqueCount:opaquePrimitives.length};
   }
+  register('pcb_model_circuit','核查冻结模型的 RC 滤波电容支线与 Kelvin 采样共用功率路径。',
+    {handle:page.handle,documentUuid:page.documentUuid,...circuitOptions.shape},
+    ({handle,documentUuid,...options}) => auditCircuitSemantics(frozen({handle,documentUuid}),options));
   register('pcb_model_physics','核算冻结模型的阻抗和载流，检查回流连续性及去耦回路。',
     {handle:page.handle,documentUuid:page.documentUuid,...physicsOptions.shape},
     args => analyzePhysics(frozen(args),args));

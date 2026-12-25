@@ -4,6 +4,17 @@ import { z } from 'zod';
 import { registerModelTools } from '../src/model-tools.mjs';
 
 const doc = {documentUuid:'pcb'};
+
+test('circuit is bound to frozen handle and document',async () => {
+  const {call,cli}=setup();
+  const {handle}=await call('pcb_model_capture',{...doc,source:'cli',sessionId:'s'});
+  cli.snapshot=() => assert.fail('unexpected refresh');
+  const run=options => call('pcb_model_circuit',{...doc,handle,...options});
+  assert.deepEqual(await run({maxFilterStubMm:0}),{schema:'lceda.circuit/v1',documentUuid:'pcb',findings:[]});
+  await assert.rejects(run({documentUuid:'wrong'}),/MISMATCHED/);
+  await assert.rejects(run({maxKelvinTapOffsetMm:-1}));
+});
+
 function setup() {
   const tools = new Map();
   const raw = { ...doc,nets:['A','B'],components:[],board:{rawUnits:'mil',copperLayers:2,
