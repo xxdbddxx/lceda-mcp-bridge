@@ -18,6 +18,7 @@ const opaque = z.array(primitive.passthrough());
 const snapshot = z.object({
   documentUuid: id, nets: z.array(z.string()), components: z.array(component),
   board: geometry.extend({
+    attributes:opaque.optional(),silkscreen:z.array(z.object({id}).passthrough()).optional(),
     stackup:z.object({unit:z.enum(['mil','mm','um']),layers:z.array(z.object({
       layerId:layer,zIndex:number,kind:z.string(),
     }).passthrough())}).passthrough().nullish(),
@@ -168,6 +169,15 @@ export function boardModel(input) {
     return { ...fields(v), x:mm(v.x), y:mm(v.y), diameter:mm(v.diameter),
       drill:mm(v.holeDiameter), viaType:v.viaType, blindRule:v.designRuleBlindViaName ?? null };
   });
+  const labels = new Map();
+  for (const p of board.attributes ?? []) {
+    const a = {id:p.primitiveId,componentId:p.parentPrimitiveId ?? null,layer:p.layer ?? null,
+      key:p.key,text:String(p.value ?? ''),visible:p.valueVisible === true,x:mm(p.x ?? 0),y:mm(p.y ?? 0),
+      fontSizeMm:mm(p.fontSize ?? 32),lineWidthMm:mm(p.lineWidth ?? 5),alignMode:p.alignMode ?? 3,
+      rotationDeg:p.rotation ?? 0,mirror:p.mirror === true,locked:p.primitiveLock === true};
+    if (!labels.has(a.id) || !a.visible) labels.set(a.id,a);
+  }
+  for (const a of board.silkscreen ?? []) if (!labels.has(a.id)) labels.set(a.id,a);
   const rawMil = {};
   for (const key of ['arcs','polylines','pours','fills','regions']) {
     board[key].forEach(obj => check(obj));
@@ -187,6 +197,7 @@ export function boardModel(input) {
     ...(board.poured && {pouredMil:board.poured}),
     nets:[...new Set([...declared,...observed])].sort(),
     undeclaredNets:[...observed].filter(net => !declared.has(net)).sort(),
+    ...((board.attributes || board.silkscreen) && {silkscreen:sortIds([...labels.values()])}),
     components:sortIds(parts), pads:sortIds(pads), lines:sortIds(lines), vias:sortIds(vias), rawMil,
   };
 }

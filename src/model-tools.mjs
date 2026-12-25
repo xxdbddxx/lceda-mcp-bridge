@@ -1,3 +1,4 @@
+import { planSilkscreenPlacement,executeSilkscreenEdit } from './core/silkscreen.mjs';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { boardModel, modelPage, sections } from './core/board.mjs';
@@ -93,6 +94,38 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   const minNetWidthsMm = z.record(z.string(),z.union([z.number().finite().positive(),
         z.object({minWidthMm:z.number().finite().positive(),maxNeckdownMm:threshold}).strict()])).optional();
   const ids = z.array(z.string()).optional();
+  let silkPlan;
+  const clearance = z.number().finite().nonnegative().optional();
+  register('pcb_silkscreen_plan','核查冻结模型的可见位号并生成就近避障方案，不写入画布。',
+    {handle:page.handle,documentUuid:page.documentUuid,allowedAttributeIds:ids,allowedComponentIds:ids,
+      targetFontSizeMm:threshold,targetLineWidthMm:threshold,padClearanceMm:clearance,drillClearanceMm:clearance,
+      edgeClearanceMm:clearance,textClearanceMm:clearance,maxAdjacencyMm:threshold,ambiguityMarginMm:clearance},
+    args => {
+      const model = frozen(args), plan = planSilkscreenPlacement(model,args), planHandle = randomUUID();
+      silkPlan = {model,plan,planHandle};
+      return {planHandle,...plan};
+    },false);
+  register('pcb_silkscreen_apply','预览位号方案。仅 apply=true 写入，回读核验通过后按需保存。',
+    {planHandle:page.handle,documentUuid:page.documentUuid,sessionId:sessionId.optional(),
+      apply:z.boolean().default(false),save:z.boolean().default(false),autoRollback:z.boolean().default(true),
+      runNativeDrc:z.boolean().default(false)},
+    async ({planHandle,documentUuid,sessionId,apply,save,autoRollback,runNativeDrc}) => {
+      if (!silkPlan || silkPlan.planHandle !== planHandle || silkPlan.plan.documentUuid !== documentUuid)
+        throw Error('STALE_OR_MISMATCHED_PLAN');
+      if (apply && !sessionId) throw Error('SESSION_REQUIRED_FOR_APPLY');
+      let after;
+      const result = await executeSilkscreenEdit({...silkPlan,apply,save,autoRollback,runNativeDrc,
+        readSnapshot:async () => (after = boardModel(await cli.snapshot(sessionId,documentUuid))),
+        applyPatch:p => cli.applySilkscreenPatch(sessionId,documentUuid,p),
+        rollbackPatch:r => cli.undoSilkscreenPatch(sessionId,documentUuid,r),
+        saveDocument:() => cli.saveDocument(sessionId,documentUuid),
+        readDrc:() => cli.drc(sessionId,documentUuid)});
+      if (result.status === 'PASS' || result.rollbackVerified) {
+        saved = {handle:randomUUID(),model:after};
+        result.afterHandle = saved.handle;
+      }
+      return result;
+    },false,true);
   const exceptions = z.object({exemptNets:ids,thermalPadIds:ids,exemptViaIds:ids}).strict().optional();
   register('pcb_repair_plan','基于冻结模型规划修线，返回毫米单位的候选补丁，不写入画布。',
     {handle:page.handle,documentUuid:page.documentUuid,allowedNets:z.array(z.string().min(1)).optional(),

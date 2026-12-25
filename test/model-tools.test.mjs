@@ -310,3 +310,26 @@ test('MCP repair flags opt into via proposals and edit schemas validate through 
   for (const extra of [{viaType:1},{drill:5},{x:Infinity}])
     await assert.rejects(edit({addVias:[{...patch.addVias[0],...extra}]}),z.ZodError);
 });
+
+test('silkscreen tools preview the frozen plan and verify CLI readback before saving',async () => {
+  const {raw,call,cli} = setup();
+  raw.components.push({primitiveId:'c',designator:'R1',layer:1,xMm:2,yMm:2,rotation:0,locked:false,pinsRawMil:[]});
+  const a = {primitiveId:'a',parentPrimitiveId:'c',key:'Designator',value:'R1',layer:3,x:0,y:0,
+    fontSize:20,lineWidth:5,valueVisible:true};
+  raw.board.attributes = [a,a,{...a,primitiveId:'hidden',valueVisible:false}];
+  const sessionId = 's', {handle} = await call('pcb_model_capture',{...doc,source:'cli',sessionId});
+  const {planHandle,patch} = await call('pcb_silkscreen_plan',{...doc,handle});
+  assert.deepEqual(patch.allowedAttributeIds,['a']);
+  const edit = args => call('pcb_silkscreen_apply',{...doc,planHandle,...args});
+  assert.equal((await edit({})).status,'PREVIEW_READY');
+  let saved = false;
+  cli.applySilkscreenPatch = async (s,d,p) => {
+    assert.deepEqual(p,{...patch,save:false});
+    const {x,y,rotation,alignMode} = p.updates[0];
+    Object.assign(a,{x:x/.0254,y:y/.0254,rotation,alignMode});
+    return {};
+  };
+  cli.saveDocument = async () => { saved = true; };
+  assert.equal((await edit({apply:true,sessionId,save:true})).status,'PASS');
+  assert.ok(saved);
+});

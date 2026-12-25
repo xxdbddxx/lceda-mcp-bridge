@@ -98,6 +98,10 @@ test('the fixed editor reader uses separate arguments and catches active-tab cha
   assert.equal((await cli.snapshot('s','d')).board.rawUnits, 'mil');
   assert.equal('poured' in (await cli.snapshot('s','d')).board,false);
   const legacy = (await cli.snapshot('s','d')).board;
+  assert.ok(!('attributes' in legacy));
+  const attribute = {primitiveId:'a',parentPrimitiveId:'c',key:'Designator',value:'R1',valueVisible:true,layer:3,x:50,y:100};
+  eda.pcb_PrimitiveAttribute = {getAll:async () => [attribute]};
+  assert.deepEqual((await cli.snapshot('s','d')).board.attributes,[attribute]);
   assert.ok(!('stackup' in legacy) && !('designRulesRaw' in legacy));
   const stackup = {unit:'mil',layers:[]}, ruleConfig = {name:'native',config:{}};
   const netRules = [{type:'net',name:'A'}], netByNetRules = {'Safe Spacing':[]};
@@ -316,4 +320,28 @@ test('compound patch gates via changes, checks targets and restores native drill
   eda.pcb_PrimitiveLine.create = async () => null;
   await assert.rejects(cli.applyTrackPatch('s','d',input),/CREATE_FAILED/);
   assert.deepEqual(calls.at(-1),['rollback']);
+});
+
+test('silkscreen authorizes the entire group and restores original mil fields',async () => {
+  const {cli,eda,calls} = trackEditor();
+  const a = {primitiveId:'a',parentPrimitiveId:'c',key:'Designator',layer:3,valueVisible:true,x:10,y:20,rotation:90};
+  const b = {...a,primitiveId:'b',primitiveLock:true};
+  eda.pcb_PrimitiveAttribute = {getAll:async () => [a,b],modify:async (id,p) => calls.push([id,p])};
+  Object.assign(eda.pcb_Document,{beginCommandGroup:async name => { calls.push(name); return {groupId:'g'}; },
+    commitCommandGroup:async id => calls.push(id),rollbackCommandGroup:async () => calls.push('rollback')});
+  const update = {id:'a',x:2.54,y:-1.27,rotation:0,alignMode:5,fontSize:.508,lineWidth:.127,mirror:false};
+  const apply = p => cli.applySilkscreenPatch('s','d',{allowedComponentIds:['c'],updates:[update],...p});
+  await assert.rejects(apply({updates:[update,{...update,id:'b'}]}),/DELETE_TARGET_REJECTED/);
+  await assert.rejects(apply({allowedAttributeIds:['b']}),/DELETE_TARGET_REJECTED/);
+  assert.deepEqual(calls,[]);
+  const result = await apply();
+  assert.deepEqual(calls,['pcbilot-silkscreen-patch',['a',{x:100,y:-50,rotation:0,alignMode:5,fontSize:20,lineWidth:5,mirror:false}],'g']);
+  await cli.undoSilkscreenPatch('s','d',result);
+  assert.deepEqual(calls.at(-2),['a',{x:10,y:20,rotation:90}]);
+  eda.pcb_Document.undoLastCommandGroup = async () => calls.push('undo');
+  await cli.undoSilkscreenPatch('s','d',result);
+  assert.equal(calls.at(-1),'undo');
+  eda.pcb_PrimitiveAttribute.modify = async () => false;
+  await assert.rejects(apply(),/ATTRIBUTE_MODIFY_FAILED/);
+  assert.equal(calls.at(-1),'rollback');
 });

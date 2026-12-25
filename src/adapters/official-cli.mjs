@@ -15,6 +15,13 @@ const documentSchema = z.object({ uuid: id, documentType: z.number().int() });
 const layerId = z.number().int().positive();
 const mm = z.number().finite().refine(v => Number.isFinite(v/0.0254));
 const point = z.tuple([mm,mm]);
+const scopeIds = z.array(z.string().min(1)).min(1).optional();
+const silkPatch = z.object({
+  allowedAttributeIds:scopeIds,allowedComponentIds:scopeIds,save:z.boolean().default(false),
+  updates:z.array(z.object({id:z.string().min(1),x:mm,y:mm,rotation:z.number().finite(),
+    alignMode:z.number().int().min(1).max(9).optional(),mirror:z.boolean().optional(),
+    fontSize:mm.refine(n => n > 0).optional(),lineWidth:mm.refine(n => n > 0).optional()}).strict()).min(1),
+}).strict().refine(p => p.allowedAttributeIds || p.allowedComponentIds);
 const patchSchema = z.object({
   allowedNets:z.array(z.string().min(1)).min(1),allowedLayers:z.array(layerId).min(1),
   allowViaChanges:z.boolean().default(false),deleteViaIds:z.array(z.string().min(1)).default([]),
@@ -60,6 +67,55 @@ async function invokeActive(eda, args) {
       throw Error('PCB_CHANGED');
   };
   guard(start);
+  const attr = eda.pcb_PrimitiveAttribute;
+  const fields = ['x','y','rotation','alignMode','fontSize','lineWidth','mirror'];
+  const pick = (a,keys) => Object.fromEntries(keys.filter(k => a[k] != null).map(k => [k,a[k]]));
+  const attributes = async () => (await attr.getAll()).map(a => {
+    const keys = ['primitiveId','parentPrimitiveId','layer','key','value','keyVisible','valueVisible','primitiveLock',...fields];
+    return Object.fromEntries(keys.map(k => [k,a[k] ?? a['getState_'+k[0].toUpperCase()+k.slice(1)]?.()]));
+  });
+  if (args.mode === 'patchSilk' || args.mode === 'undoSilk') {
+    const doc = eda.pcb_Document, undo = args.mode === 'undoSilk';
+    const all = await attributes(), seen = new Set();
+    const updates = args.rows.map(([id,...values]) => ({id,...Object.fromEntries(fields.map((k,i) => [k,values[i]]))}));
+    const beforeAttributesMil = updates.map(({id}) => {
+      const matches = all.filter(a => a.primitiveId === id), a = matches[0];
+      if (matches.length !== 1 || seen.has(id) || a.key !== 'Designator' || a.valueVisible !== true ||
+          a.primitiveLock || ![3,4].includes(a.layer) ||
+          (args.allowedAttributeIds && !args.allowedAttributeIds.includes(id)) ||
+          (args.allowedComponentIds && !args.allowedComponentIds.includes(a.parentPrimitiveId)))
+        throw Error('DELETE_TARGET_REJECTED');
+      seen.add(id);
+      return {id,...pick(a,fields)};
+    });
+    guard(await info());
+    if (undo && typeof doc?.undoLastCommandGroup === 'function' && await doc.undoLastCommandGroup() !== false) {
+      guard(await info());
+      return {documentUuid:start.uuid,method:'undoLastCommandGroup'};
+    }
+    if (['beginCommandGroup','commitCommandGroup','rollbackCommandGroup'].some(k => typeof doc?.[k] !== 'function'))
+      throw Error('COMMAND_GROUP_UNSUPPORTED');
+    const group = await doc.beginCommandGroup('pcbilot-silkscreen-patch');
+    const groupId = group?.groupId ?? group;
+    if (typeof groupId !== 'string' || !groupId.trim()) throw Error('COMMAND_GROUP_FAILED');
+    try {
+      for (const u of updates) {
+        guard(await info());
+        const values = pick(u,fields);
+        if (!undo) for (const k of ['x','y','fontSize','lineWidth']) if (k in values) values[k] /= .0254;
+        if (await attr.modify(u.id,values) === false) throw Error('ATTRIBUTE_MODIFY_FAILED');
+      }
+      guard(await info());
+      if (await doc.commitCommandGroup(groupId) === false) throw Error('COMMAND_GROUP_COMMIT_FAILED');
+    } catch (err) {
+      if (await doc.rollbackCommandGroup(groupId) === false) throw Error('ROLLBACK_FAILED');
+      throw err;
+    }
+    guard(await info());
+    if (args.save && await doc.save() === false) throw Error('SAVE_FAILED');
+    return undo ? {documentUuid:start.uuid,method:'inversePatch'} :
+      {documentUuid:start.uuid,beforeAttributesMil,commandGroupId:groupId,updatedCount:seen.size,saved:args.save};
+  }
   if (args.mode === 'patchTracks') {
     const lines = eda.pcb_PrimitiveLine;
     const deletedLinesMil = [], createdLineIds = [];
@@ -213,6 +269,9 @@ async function invokeActive(eda, args) {
       violations:Array.isArray(res?.violations) ? res.violations : []};
   }
   const board = { rawUnits: 'mil', copperLayers: await eda.pcb_Layer.getTheNumberOfCopperLayers() };
+  if (typeof attr?.getAll === 'function') board.attributes = (await attributes())
+    .filter(a => a.key === 'Designator' || [3,4].includes(a.layer))
+    .sort((a,b) => a.primitiveId < b.primitiveId ? -1 : a.primitiveId > b.primitiveId ? 1 : 0);
   if (typeof eda.pcb_Layer?.getStackup === 'function') board.stackup = await eda.pcb_Layer.getStackup();
   const drc = eda.pcb_Drc;
   if (typeof drc?.getCurrentRuleConfiguration === 'function') board.designRulesRaw = {
@@ -289,8 +348,24 @@ export function officialCli(runCommand = execute) {
     return command('invoke', '--session', sessionId, '--timeout', '30000',
       '--code', 'return (' + invokeActive.toString() + ')(eda, __CLI__.args)', '--args', JSON.stringify(args));
   }
+  // Avoid Windows command-line overflow on full-board attribute batches.
+  const silkRows = updates => updates.map(a => [a.id,a.x,a.y,a.rotation,a.alignMode,a.fontSize,a.lineWidth,a.mirror]);
   return {
     doctor, sessions,
+    async applySilkscreenPatch(sessionId,documentUuid,patch) {
+      id.parse(documentUuid);
+      const {updates,...scope} = silkPatch.parse(patch);
+      const result = await invoke(sessionId,{documentUuid,mode:'patchSilk',...scope,rows:silkRows(updates)});
+      if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
+      return result;
+    },
+    async undoSilkscreenPatch(sessionId,documentUuid,{documentUuid:source,beforeAttributesMil:updates}) {
+      id.parse(documentUuid);
+      if (source !== documentUuid || !updates?.length) throw Error('PCB_MISMATCH');
+      const result = await invoke(sessionId,{documentUuid,mode:'undoSilk',rows:silkRows(updates)});
+      if (result?.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
+      return result;
+    },
     async applyTrackPatch(sessionId,documentUuid,patch) {
       id.parse(documentUuid);
       const data = patchSchema.parse(patch);

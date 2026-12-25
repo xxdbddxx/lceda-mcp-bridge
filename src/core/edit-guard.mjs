@@ -14,9 +14,14 @@ const pouredRow = p => ({...p,fills:Array.isArray(p.fills)
   ? rows(p.fills.map(({fill,lineWidth,rings}) => ({fill,lineWidth,rings}))) : p.fills});
 
 // Sort primitive collections only. Polygon vertices and shape parameters are ordered.
-function fixed(m) {
+function fixed(m,allowed = []) {
+  const silk = m.silkscreen?.map(a => {
+    if (!allowed.includes(a.id) || a.locked || !a.visible || a.key !== 'Designator') return a;
+    const {x,y,rotationDeg,alignMode,fontSizeMm,lineWidthMm,mirror,...identity} = a;
+    return identity;
+  });
   return {...(m.stackup && {stackup:m.stackup}),...(m.designRules && {designRules:m.designRules}),
-    components:rows(m.components.map(c => ({...c,padIds:c.padIds?.toSorted()}))),pads:rows(m.pads),
+    ...(silk && {silkscreen:rows(silk)}),components:rows(m.components.map(c => ({...c,padIds:c.padIds?.toSorted()}))),pads:rows(m.pads),
     pouredMil:m.pouredMil ? rows(m.pouredMil.map(pouredRow)) : null,
     rawMil:Object.fromEntries(Object.entries(m.rawMil).map(([k,v]) => [k,Array.isArray(v) ? rows(v) : v]))};
 }
@@ -127,7 +132,7 @@ export function verifyEditOutcome(plan,afterModel,options = {}) {
     const outside = [...allowSet].filter(layer => !scope.allowedLayers.includes(layer));
     if (outside.length) report('OUT_OF_SCOPE_LAYER_CHANGE',outside);
   }
-  const a = fixed(before), b = fixed(afterModel);
+  const a = fixed(before,options.allowSilkscreenIds), b = fixed(afterModel,options.allowSilkscreenIds);
   const fields = Object.keys({...a,...b}).filter(k => {
     if (k !== 'pouredMil' || !allowSet.size) return stable(a[k]) !== stable(b[k]);
     const old = before.pouredMil, next = afterModel.pouredMil;

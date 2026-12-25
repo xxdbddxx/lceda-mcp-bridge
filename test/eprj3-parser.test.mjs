@@ -228,3 +228,11 @@ test('offline via enums and inherited selector bindings',() => {
   assert.deepEqual(m.designRules.blindViaSpans.span,[1,15]);
   assert.equal(m.designRules.netTrackWidthsMm.A.min,.508);
 });
+
+test('ATTR silk origins and dimensions normalize to board units',() => {
+  const p = {parentId:'c',layerId:4,key:'Designator',value:'C2',x:100,y:-50,fontSize:20,strokeWidth:5,
+    origin:'RIGHT_BOTTOM',angle:90,mirror:true,locked:true,valueVisible:true};
+  const {model} = parseEpcb2ToBoard(head()+layer+row('ATTR','s',p)+row('ATTR','f',{key:'Footprint'}));
+  assert.deepEqual(model.silkscreen,[{id:'s',componentId:'c',layer:4,key:'Designator',text:'C2',visible:true,
+    x:2.54,y:-1.27,fontSizeMm:.508,lineWidthMm:.127,alignMode:9,rotationDeg:90,mirror:true,locked:true}]);
+});
