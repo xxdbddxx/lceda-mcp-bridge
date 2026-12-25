@@ -310,15 +310,19 @@ async function invokeActive(eda, args) {
   }
   const nets = await eda.pcb_Net.getAllNetsName();
   const components = [];
-  for (const c of await eda.pcb_PrimitiveComponent.getAll()) {
+  const all = await eda.pcb_PrimitiveComponent.getAll();
+  async function readComponent(c) {
     const primitiveId = c.getState_PrimitiveId();
     const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(primitiveId);
-    components.push({
+    return {
       primitiveId, designator: c.getState_Designator(), layer: c.getState_Layer(),
       xMm: c.getState_X() * 0.0254, yMm: c.getState_Y() * 0.0254,
       rotation: c.getState_Rotation(), locked: c.getState_PrimitiveLock(),
       pinsRawMil: pins.map(p => ({ primitiveId: p.getState_PrimitiveId() })),
-    });
+    };
+  }
+  for (let i = 0; i < all.length; i += 32) {
+    components.push(...await Promise.all(all.slice(i, i + 32).map(readComponent)));
   }
   guard(await info());
   return { documentUuid: start.uuid, board, nets, components };

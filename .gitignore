@@ -17,3 +17,5 @@ AGENTS.md
 !/scripts/routing-path.mjs
 !/scripts/routing-axis-path.mjs
 !/scripts/routing-vias.mjs
+!/scripts/build-reference-4layer.mjs
+!test/fixtures/reference-4layer-mcu/reference-4layer-mcu.eprj3

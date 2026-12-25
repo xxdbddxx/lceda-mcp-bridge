@@ -135,7 +135,8 @@ function normalizeRules(raw) {
 
 export function boardModel(input) {
   const { documentUuid, nets, components, board } = snapshot.parse(input);
-  const values = Object.entries(board.componentValues ?? {}).filter(([,v]) => v.trim()).sort(([a],[b]) => a<b ? -1 : 1);
+  const valueMap = new Map(Object.entries(board.componentValues ?? {}));
+  const designators = new Map(components.map(c => [c.primitiveId,c.designator]));
   const owners = new Map();
   const ids = new Set();
   const check = (obj,seen = ids) => {
@@ -173,12 +174,17 @@ export function boardModel(input) {
   });
   const labels = new Map();
   for (const p of board.attributes ?? []) {
+    if (p.key === 'Value' && typeof p.value === 'string' && p.value.trim()) {
+      const ref = designators.get(p.parentPrimitiveId);
+      if (ref?.trim() && !valueMap.has(ref)) valueMap.set(ref,p.value);
+    }
     const a = {id:p.primitiveId,componentId:p.parentPrimitiveId ?? null,layer:p.layer ?? null,
       key:p.key,text:String(p.value ?? ''),visible:p.valueVisible === true,x:mm(p.x ?? 0),y:mm(p.y ?? 0),
       fontSizeMm:mm(p.fontSize ?? 32),lineWidthMm:mm(p.lineWidth ?? 5),alignMode:p.alignMode ?? 3,
       rotationDeg:p.rotation ?? 0,mirror:p.mirror === true,locked:p.primitiveLock === true};
     if (!labels.has(a.id) || !a.visible) labels.set(a.id,a);
   }
+  const values = [...valueMap].filter(([,v]) => v.trim()).sort(([a],[b]) => a<b ? -1 : 1);
   for (const a of board.silkscreen ?? []) if (!labels.has(a.id)) labels.set(a.id,a);
   const rawMil = {};
   for (const key of ['arcs','polylines','pours','fills','regions']) {

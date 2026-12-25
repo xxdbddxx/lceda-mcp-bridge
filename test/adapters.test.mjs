@@ -84,6 +84,43 @@ test('JSON envelope and business result checked separately', async () => {
     await assert.rejects(officialCli(async () => text).doctor(), /CLI_/);
   await assert.rejects(mock(() => ({documentUuid:'x',board:{}})).snapshot('s','d'), /PCB_MISMATCH/);
 });
+test('snapshot waits for each batch of 32, preserves pin ownership and checks the final tab', async () => {
+  const parts = Array.from({length:70},(_,i) => ({
+    getState_PrimitiveId:() => 'c'+i, getState_Designator:() => 'R'+i,
+    getState_Layer:() => 1, getState_X:() => i, getState_Y:() => -i,
+    getState_Rotation:() => 90, getState_PrimitiveLock:() => !!(i%2),
+  }));
+  for (const switchTab of [false,true]) {
+    let tabId = 't', completed = 0;
+    const pending = [], batches = [];
+    const eda = {dmt_SelectControl:{getCurrentDocumentInfo:async () => ({uuid:'d',documentType:3,tabId})},
+      pcb_Layer:{getTheNumberOfCopperLayers:async () => 2}, pcb_Net:{getAllNetsName:async () => []}};
+    for (const name of ['Line','Via','Pad','Arc','Polyline','Pour','Fill','Region'])
+      eda['pcb_Primitive'+name] = {getAll:async () => []};
+    eda.pcb_PrimitiveComponent = {
+      getAll:async () => parts,
+      getAllPinsByPrimitiveId:id => new Promise(resolve => {
+        if (!pending.length) setImmediate(() => {
+          batches.push(pending.length);
+          for (const finish of pending.splice(0).reverse()) finish();
+        });
+        pending.push(() => {
+          if (++completed === parts.length && switchTab) tabId = 'other';
+          resolve([{getState_PrimitiveId:() => id+'p'}]);
+        });
+      }),
+    };
+    const cli = mock(args => Function('eda','__CLI__',args[args.indexOf('--code')+1])(
+      eda,{args:JSON.parse(args[args.indexOf('--args')+1])}));
+    if (switchTab) await assert.rejects(cli.snapshot('s','d'),/PCB_CHANGED/);
+    else assert.deepEqual((await cli.snapshot('s','d')).components,parts.map((_,i) => ({
+      primitiveId:'c'+i,designator:'R'+i,layer:1,xMm:i*.0254,yMm:-(i*.0254) || 0,
+      rotation:90,locked:!!(i%2),pinsRawMil:[{primitiveId:'c'+i+'p'}],
+    })));
+    assert.deepEqual(batches,[32,32,6]);
+  }
+});
+
 test('the fixed editor reader uses separate arguments and catches active-tab changes', async () => {
   let tab = 't';
   const eda = { dmt_SelectControl:{getCurrentDocumentInfo:async () => ({uuid:'d',documentType:3,tabId:tab})},

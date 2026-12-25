@@ -294,11 +294,12 @@ function buildBoard(documents,documentUuid,precision,schematic) {
     viaType:({NORMAL:0,VIA:0,BLIND:1,SUTURE:2})[p.viaType] ?? p.viaType}));
   const board = {rawUnits:'mil',copperLayers:copperLayerIds.length,copperLayerIds,lines,vias,pads};
   if (schematic) board.componentValues = Object.fromEntries(schematic.components.filter(c => c.value).map(c => [c.designator,c.value]));
-  const origins = ['LEFT','CENTER','RIGHT'].flatMap(x => ['TOP','CENTER','BOTTOM'].map(y => x+'_'+y));
+  const origins = ['LEFT','CENTER','RIGHT'].flatMap(x => ['TOP','MIDDLE','BOTTOM'].map(y => x+'_'+y));
   if (r.ATTR) board.attributes = r.ATTR.filter(({payload:p}) => p.key === 'Designator' || [3,4].includes(p.layerId))
     .map(({id,payload:p}) => ({primitiveId:id,parentPrimitiveId:p.parentId,layer:p.layerId,x:p.x,y:p.y,
       key:p.key,value:p.value,keyVisible:p.keyVisible,valueVisible:p.valueVisible,fontSize:p.fontSize,
-      lineWidth:p.strokeWidth,alignMode:Number.isInteger(p.origin) ? p.origin : (origins.indexOf(p.origin)+1 || 3),
+      lineWidth:p.strokeWidth,alignMode:Number.isInteger(p.origin) ? p.origin :
+        p.origin === 'CENTER' ? 5 : (origins.indexOf(p.origin)+1 || 3),
       rotation:p.angle,mirror:p.mirror,primitiveLock:p.locked}));
   if (r.LAYER_PHYS) {
     const names = new Map(r.LAYER.map(({payload:p}) => [p.layerId,p]));
