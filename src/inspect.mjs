@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { readFile, lstat } from 'node:fs/promises';
+// MIT-NC (Non-Commercial). Use, copy, modify and distribute for non-commercial purposes with this notice. No warranty.
+import { readFile, lstat, writeFile } from 'node:fs/promises';
+import { renderBoardSvg, renderDiffSvg } from './core/svg-render.mjs';
 import { auditCircuitSemantics } from './core/circuit.mjs';
 import { officialCli } from './adapters/official-cli.mjs';
 import { boardModel, modelPage } from './core/board.mjs';
@@ -9,7 +11,23 @@ import { evaluateRules } from './core/rules.mjs';
 import { inspectEprj3Project, loadEprj3Project, parseEpcb2ToBoard } from './core/eprj3-parser.mjs';
 
 const cli = officialCli();
+async function svgModel(file) {
+  if (/\.eprj3$/i.test(file) || (await lstat(file)).isDirectory()) return (await loadEprj3Project(file)).model;
+  const source = (await readFile(file,'utf8')).replace(/^\uFEFF/,'');
+  if (/\.epcb2$/i.test(file)) return parseEpcb2ToBoard(source).model;
+  const snapshot = JSON.parse(source);
+  const data = snapshot.model ?? snapshot.raw ?? snapshot;
+  return data.schema === 'lceda.board/v1' ? data : boardModel(data);
+}
 async function inspect([action, ...args]) {
+  if ((action === 'svg' && [1,2].includes(args.length)) || (action === 'svg-diff' && [2,3].includes(args.length))) {
+    const first = await svgModel(args[0]), diff = action === 'svg-diff';
+    const svg = diff ? renderDiffSvg(first,await svgModel(args[1])) : renderBoardSvg(first);
+    const path = args[diff ? 2 : 1];
+    if (!path) return svg;
+    await writeFile(path,svg,'utf8');
+    return {ok:true,path,bytes:Buffer.byteLength(svg)};
+  }
   if (action === 'doctor' && !args.length) return cli.doctor();
   if (action === 'sessions' && !args.length) return cli.sessions();
   if (action === 'drc' && args.length === 2) return cli.drc(...args);
@@ -59,11 +77,13 @@ async function inspect([action, ...args]) {
     const topology = analyzeTopology(model);
     return {board:modelPage(model),topology,rules:evaluateRules(model,{topologyResult:topology})};
   }
-  throw Error('Usage: node src/inspect.mjs doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | epcb2 FILE.epcb2 | eprj3 PROJECT_DIR_OR_FILE.eprj3 [PCB_UUID] | eprj3-list PROJECT_DIR_OR_FILE.eprj3 | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID | physics SNAPSHOT.json | physics SID UUID | circuit SNAPSHOT_OR_EPRJ3 [PCB_UUID] | circuit SID UUID');
+  throw Error('Usage: node src/inspect.mjs svg SNAPSHOT.json|PROJECT.eprj3|FILE.epcb2 [OUT.svg] | svg-diff BEFORE.json AFTER.json [OUT.svg] | doctor | sessions | document SID | drc SID UUID | summary|model|snapshot SID UUID | epcb2 FILE.epcb2 | eprj3 PROJECT_DIR_OR_FILE.eprj3 [PCB_UUID] | eprj3-list PROJECT_DIR_OR_FILE.eprj3 | offline SNAPSHOT.json | analyze SNAPSHOT.json | analyze SID UUID | physics SNAPSHOT.json | physics SID UUID | circuit SNAPSHOT_OR_EPRJ3 [PCB_UUID] | circuit SID UUID');
 }
 
 try {
-  console.log(JSON.stringify(await inspect(process.argv.slice(2)),null,2));
+  const result = await inspect(process.argv.slice(2));
+  if (typeof result === 'string' && ['svg','svg-diff'].includes(process.argv[2])) process.stdout.write(result);
+  else console.log(JSON.stringify(result,null,2));
 } catch (e) {
   console.error(e instanceof SyntaxError ? 'INVALID_JSON' : e.message);
   process.exitCode = 1;
