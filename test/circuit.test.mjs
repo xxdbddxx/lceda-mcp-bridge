@@ -61,3 +61,26 @@ test('invalid circuit inputs',() => {
     {rcFilters:[{}]},{kelvinShunts:[{shunt:''}]},{referenceNets:[2]}])
     assert.throws(() => audit(filter(0),o),/INVALID_CIRCUIT_OPTIONS/);
 });
+
+test('POLYGON and NGON pads resolve edge contacts for filter and Kelvin checks',() => {
+  const poly = [[ -60,-20 ],[ 60,-20 ],[ 60,20 ],[ -60,20 ]].flat();
+  const shunt = [
+    {id:'R11',componentId:'R1',number:'1',x:-4,y:0,net:'IN',layer:1,shapeRawMil:['NGON',40,6],rotationDeg:0},
+    {id:'R12',componentId:'R1',number:'2',x:0,y:0,net:'N',layer:1,shapeRawMil:['POLYGON',poly],rotationDeg:0},
+    {id:'U21',componentId:'U2',number:'1',x:4,y:4,net:'N',layer:1,shapeRawMil:['CIRCLE',1/.0254],rotationDeg:0},
+    {id:'J12',componentId:'J1',number:'2',x:9,y:0,net:'N',layer:1,shapeRawMil:['CIRCLE',1/.0254],rotationDeg:0},
+  ];
+  // Track starts at the polygon pad's right edge (x = +1.524 mm), not at origin (0,0).
+  const m = {...board(shunt,[line([1.524,0],[9,0],1.2),line([4,0],[4,4])]),componentValues:{R1:'10mR'}};
+  const f = audit(m).findings;
+  assert.equal(f.length,1);
+  assert.equal(f[0].ruleId,'KELVIN_SENSE_SHARED_POWER_PATH');
+  assert.ok(f[0].sharedPowerLengthMm > 3 && f[0].sharedPowerLengthMm < 3.6);
+  // Edge-connected POLYGON receiver pad still catches a bypassed RC filter capacitor.
+  const rf = board([
+    {id:'R21',componentId:'R2',number:'1',x:-2,y:0,net:'IN',layer:1,shapeRawMil:['NGON',40,6],rotationDeg:0},
+    {id:'R22',componentId:'R2',number:'2',x:0,y:0,net:'N',layer:1,shapeRawMil:['POLYGON',poly],rotationDeg:0},
+    pad('C1','1',4,3.5),pad('C1','2',6,3.5,'GND'),pad('U1','3',8,0),
+  ],[line([1.524,0],[8,0]),line([4,0],[4,3.5])]);
+  assert.equal(audit(rf).findings[0].ruleId,'SERIES_PASSIVE_BYPASSED');
+});

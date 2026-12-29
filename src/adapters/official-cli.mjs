@@ -270,7 +270,7 @@ async function invokeActive(eda, args) {
   }
   const board = { rawUnits: 'mil', copperLayers: await eda.pcb_Layer.getTheNumberOfCopperLayers() };
   if (typeof attr?.getAll === 'function') board.attributes = (await attributes())
-    .filter(a => a.key === 'Designator' || [3,4].includes(a.layer))
+    .filter(a => ['Designator','Value'].includes(a.key) || [3,4].includes(a.layer))
     .sort((a,b) => a.primitiveId < b.primitiveId ? -1 : a.primitiveId > b.primitiveId ? 1 : 0);
   if (typeof eda.pcb_Layer?.getStackup === 'function') board.stackup = await eda.pcb_Layer.getStackup();
   const drc = eda.pcb_Drc;

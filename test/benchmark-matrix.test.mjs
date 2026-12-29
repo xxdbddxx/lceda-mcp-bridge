@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp,readdir,rm } from 'node:fs/promises';
+import { mkdtemp,readdir,readFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBenchmarkMatrix,formatMarkdownReport } from '../src/benchmark-matrix.mjs';
@@ -31,6 +31,15 @@ test('default matrix needs no EDA and live metrics render only when supplied',as
   assert.equal(s.findingsAfter,0);
   assert.ok(s.repositionedCount >= 1);
   assert.match(offline,/## 1\.0\.0 Capabilities/);
+  assert.match(offline,/## Reference 4-Layer MCU Board \(120 Components\)/);
+  const ref4 = report.reference4Layer;
+  assert.deepEqual([ref4.copperLayers,ref4.components,ref4.pads,ref4.schematicComponents],[4,120,300,120]);
+  assert.deepEqual([ref4.rulesAfter,ref4.viaInPadRelocated,ref4.layerJumpViasAdded,ref4.silkscreenBefore,ref4.silkscreenAfter],
+    [0,1,2,16,0]);
+  assert.equal(ref4.usbDiffPairMatched,1);
+  assert.ok(ref4.splitPlaneCrossings >= 1 && ref4.decouplingFindings >= 1);
+  assert.equal(ref4.circuitFindings,2);
+  assert.ok(ref4.diffSvgBytes > 0 && ref4.diffSvgBytes < 140 * 1024);
   for (const name of Object.keys(report.v1Capabilities)) assert.ok(offline.includes('| '+name+' |'));
   const live = {
     baseline:{coverageComplete:true,unknownReasons:[],pouredCount:2,thermalSpokeCount:7,drcTotal:3,
@@ -53,6 +62,21 @@ test('default matrix needs no EDA and live metrics render only when supplied',as
   const extended = formatMarkdownReport({...report,live});
   assert.match(extended,/stackup valid: true, default clearance: 0\.127 mm, silkscreen: 12/);
   assert.match(extended,/viaAndSilkscreen \| 45\.000 \| Δ 0 \| PASS, vias: 1, rebuilt layers: 1, 2, silkscreen: PASS, DRC Δ -1/);
+  assert.doesNotMatch(extended,/reference4LayerLive/);
+  live.reference4LayerLive = {snapshotMs:1200,coverageComplete:true,usbDiffPairMatched:1,splitPlaneCrossings:1,
+    circuitFindings:2,trackStatus:'PASS',rulesAfter:0,trackDrcDelta:0,silkStatus:'PASS',silkBefore:16,
+    silkAfter:0,silkDrcDelta:0,totalMs:5000};
+  const withRef4 = formatMarkdownReport({...report,live});
+  assert.match(withRef4,/reference4LayerLive \| 5000\.000 \| Δ 0 \/ 0 \| snapshot: 1200\.000 ms, coverage complete: true, tracks: PASS \(rules after: 0\), silkscreen: PASS \(16 → 0\), USB diff: 1, split crossings: 1, circuit findings: 2/);
+});
+
+test('generated showcase SVG assets exist, are well-formed and stay under 140 KB',async () => {
+  for (const name of ['reference-4layer-routing-diff.svg','reference-4layer-silkscreen-diff.svg']) {
+    const svg = await readFile(new URL('../docs/assets/'+name,import.meta.url),'utf8');
+    assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'),name);
+    assert.ok(!/\b(?:NaN|Infinity)\b/.test(svg),name);
+    assert.ok(Buffer.byteLength(svg,'utf8') < 140 * 1024,name);
+  }
 });
 
 test('public matrix distinguishes preflight, recovery and baseline edits without leaving copies',async t => {

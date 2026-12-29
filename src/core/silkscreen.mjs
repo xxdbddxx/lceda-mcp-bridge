@@ -1,9 +1,27 @@
+import { z } from 'zod';
 import { boardFingerprint } from './edit-guard.mjs';
 import { arcPoints, padShape, pathPointsMil, pointInComplexPolygon } from './topology.mjs';
 
 const eps = 1e-9;
-const defaults = {padClearanceMm:.15,drillClearanceMm:.15,edgeClearanceMm:.2,textClearanceMm:.15,
-  maxAdjacencyMm:1.5,ambiguityMarginMm:.05};
+const pos = z.number().finite().positive();
+const nonneg = z.number().finite().nonnegative();
+const silkscreenOptions = z.object({
+  allowedAttributeIds:z.array(z.string()).optional(),
+  allowedComponentIds:z.array(z.string()).optional(),
+  targetFontSizeMm:pos.optional(),
+  targetLineWidthMm:pos.optional(),
+  padClearanceMm:nonneg.default(.15),
+  drillClearanceMm:nonneg.default(.15),
+  edgeClearanceMm:nonneg.default(.2),
+  textClearanceMm:nonneg.default(.15),
+  maxAdjacencyMm:pos.default(1.5),
+  ambiguityMarginMm:nonneg.default(.05),
+}).strict();
+function assertModel(m) {
+  if (m?.schema !== 'lceda.board/v1' || typeof m.documentUuid !== 'string' ||
+      !Array.isArray(m.components) || !Array.isArray(m.pads) || !Array.isArray(m.vias))
+    throw Error('INVALID_BOARD_MODEL');
+}
 const byId = (a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 const visible = a => a.visible === true && [3,4].includes(a.layer);
 const rad = d => (d ?? 0)*Math.PI/180;
@@ -83,8 +101,12 @@ function inside([x,y],border) {
     if ((b > y) !== (d > y) && x < a+(y-b)*(c-a)/(d-b)) odd = !odd;
   return odd;
 }
-function context(m,options) {
-  const o = {...defaults,...options}, border = outline(m);
+function context(m,options = {}) {
+  assertModel(m);
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw Error('INVALID_SILKSCREEN_OPTIONS');
+  const parsed = silkscreenOptions.safeParse(options);
+  if (!parsed.success) throw Error('INVALID_SILKSCREEN_OPTIONS');
+  const o = parsed.data, border = outline(m);
   const drills = m.vias.map(v => circle(v,v.drill/2)), boxes = new Map();
   const pads = m.pads.map(p => {
     const body = padBody(p), [l,b,r,t] = body.box;
@@ -194,19 +216,28 @@ function matches(expected,actual) {
   return hash({...actual,silkscreen}) === hash(expected);
 }
 export async function executeSilkscreenEdit({model,plan,apply = false,save = false,autoRollback = true,
-  readSnapshot,applyPatch,rollbackPatch,saveDocument,beforeDrc,readDrc,runNativeDrc = false}) {
+  readSnapshot,applyPatch,rollbackPatch,saveDocument,beforeDrc,readDrc,runNativeDrc = false} = {}) {
+  assertModel(model);
+  if (plan?.schema !== 'lceda.silkscreen-plan/v1' || typeof plan.documentUuid !== 'string' ||
+      !Array.isArray(plan.proposals) || !Array.isArray(plan.patch?.allowedAttributeIds) ||
+      !Array.isArray(plan.patch?.updates)) throw Error('INVALID_SILKSCREEN_PLAN');
+  if (![apply,save,autoRollback,runNativeDrc].every(v => typeof v === 'boolean')) throw Error('INVALID_EDIT_OPTIONS');
   const {documentUuid,patch} = plan;
   if (model.documentUuid !== documentUuid) throw Error('PCB_MISMATCH');
   const result = {schema:'lceda.silkscreen-execution/v1',documentUuid,applied:false,saved:false,preview:patch};
   if (apply !== true) return {...result,status:'PREVIEW_READY'};
+  if (typeof readSnapshot !== 'function' ||
+      (patch.updates.length > 0 && typeof applyPatch !== 'function') ||
+      (runNativeDrc && (!beforeDrc || patch.updates.length > 0) && typeof readDrc !== 'function') ||
+      (save && typeof saveDocument !== 'function')) throw Error('INVALID_EDIT_CALLBACKS');
   const baseline = hash(model);
+  const current = await readSnapshot();
+  if (current?.documentUuid !== documentUuid || hash(current) !== baseline)
+    return {...result,status:'BLOCKED',blockedReasons:[{code:'BASELINE_DRIFT'}]};
   if (runNativeDrc) {
     beforeDrc ??= await readDrc();
-    if (!Number.isInteger(beforeDrc.total) || beforeDrc.total < 0) throw Error('DRC_BASELINE_REQUIRED');
+    if (!Number.isInteger(beforeDrc?.total) || beforeDrc.total < 0) throw Error('DRC_BASELINE_REQUIRED');
   }
-  if (hash(await readSnapshot()) !== baseline)
-    return {...result,status:'BLOCKED',blockedReasons:[{code:'BASELINE_DRIFT'}]};
-  if (save && typeof saveDocument !== 'function') throw Error('SAVE_CALLBACK_REQUIRED');
   result.status = 'NO_OP';
   if (patch.updates.length) {
     const changes = new Map(plan.proposals.map(p => [p.id,p.after]));
@@ -217,7 +248,7 @@ export async function executeSilkscreenEdit({model,plan,apply = false,save = fal
       if (!matches(expected,await readSnapshot())) throw Error('SILKSCREEN_READBACK_MISMATCH');
       if (runNativeDrc) {
         const after = await readDrc();
-        if (!Number.isInteger(after.total) || after.total < 0 || after.total > beforeDrc.total)
+        if (!Number.isInteger(after?.total) || after.total < 0 || after.total > beforeDrc.total)
           throw Error('NATIVE_DRC_REGRESSION');
       }
       result.status = 'PASS';
@@ -226,14 +257,16 @@ export async function executeSilkscreenEdit({model,plan,apply = false,save = fal
       if (!autoRollback || !rollbackPatch) return {...result,status:'ROLLBACK_REQUIRED'};
       try {
         const rollbackInfo = await rollbackPatch(result.patchResult);
-        if (hash(await readSnapshot()) !== baseline) throw Error('ROLLBACK_FINGERPRINT_MISMATCH');
+        const restored = await readSnapshot();
+        if (restored?.documentUuid !== documentUuid || hash(restored) !== baseline)
+          throw Error('ROLLBACK_FINGERPRINT_MISMATCH');
         return {...result,status:'ROLLED_BACK',rolledBack:true,rollbackVerified:true,rollbackInfo};
       } catch (failure) {
         return {...result,status:'DISK_RESTORE_REQUIRED',rolledBack:false,rollbackVerified:false,rollbackError:failure.message};
       }
     }
   }
-  if (save) {
+  if (save && result.applied && result.status === 'PASS') {
     if (await saveDocument() === false) throw Error('SAVE_FAILED');
     result.saved = true;
   }

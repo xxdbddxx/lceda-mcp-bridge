@@ -1,0 +1,39 @@
+MIT Non-Commercial License (MIT-NC)
+
+Copyright (c) 2026 xxdbddxx and lceda-mcp-bridge (PCBilot) contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software, reference hardware project fixtures, and associated
+documentation files (the "Software"), to deal in the Software for non-commercial
+purposes only, including without limitation the rights to use, copy, modify,
+merge, publish, and distribute copies of the Software, subject to the following
+conditions:
+
+1. Non-Commercial Use Only. The Software may be used solely for personal
+   learning, academic research, non-commercial technical evaluation, and
+   non-commercial open-source collaboration. Without prior written permission
+   from the copyright holder, the Software may not be used for any commercial
+   purpose, integrated into a commercial product or SaaS offering, sublicensed
+   for fee, or used to provide paid services.
+
+2. Notice Retention. The above copyright notice, this non-commercial condition,
+   and the disclaimer below shall be included in all copies or substantial
+   portions of the Software.
+
+3. No Warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+   EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES
+   OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+   ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+---
+
+中文摘要（非约束性译文，以英文条款为准）：
+
+本仓库（含源码、公开 4 层参考工程夹具、生成脚本与文档 SVG 资产）采用 MIT-NC
+（非商业）许可协议。允许个人学习、学术研究、非商业技术评测及非商业开源协作免费
+使用、复制、修改与再分发（须完整保留版权声明与本许可条款）。未经版权持有人事先
+书面授权，禁止用于任何商业用途、商业产品集成或收费服务。本软件按“原样”提供，
+不附带任何明示或默示担保。

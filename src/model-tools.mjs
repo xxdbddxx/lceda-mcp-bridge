@@ -101,8 +101,8 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
     {handle:page.handle,documentUuid:page.documentUuid,allowedAttributeIds:ids,allowedComponentIds:ids,
       targetFontSizeMm:threshold,targetLineWidthMm:threshold,padClearanceMm:clearance,drillClearanceMm:clearance,
       edgeClearanceMm:clearance,textClearanceMm:clearance,maxAdjacencyMm:threshold,ambiguityMarginMm:clearance},
-    args => {
-      const model = frozen(args), plan = planSilkscreenPlacement(model,args), planHandle = randomUUID();
+    ({handle,documentUuid,...options}) => {
+      const model = frozen({handle,documentUuid}), plan = planSilkscreenPlacement(model,options), planHandle = randomUUID();
       silkPlan = {model,plan,planHandle};
       return {planHandle,...plan};
     },false);
@@ -131,11 +131,11 @@ export function registerModelTools(server, bridgeCall, cli = officialCli()) {
   register('pcb_repair_plan','基于冻结模型规划修线，返回毫米单位的候选补丁，不写入画布。',
     {handle:page.handle,documentUuid:page.documentUuid,allowedNets:z.array(z.string().min(1)).optional(),
       relocateViaInPad:z.boolean().default(false),allowLayerJump:z.boolean().default(false),
-      repairNeckdowns:z.boolean().default(false),minNetWidthsMm,
+      repairNeckdowns:z.boolean().default(false),rebuildPours:z.boolean().default(false),minNetWidthsMm,
       clearanceMm:threshold,chamferMm:z.number().finite().nonnegative().optional(),maxChamferMm:threshold,exceptions},
     args => planTrackRepairs(frozen(args),{allowedNets:args.allowedNets,clearanceMm:args.clearanceMm,
       relocateViaInPad:args.relocateViaInPad,allowLayerJump:args.allowLayerJump,
-      repairNeckdowns:args.repairNeckdowns,chamferMm:args.chamferMm,
+      repairNeckdowns:args.repairNeckdowns,rebuildPours:args.rebuildPours,chamferMm:args.chamferMm,
       ruleOptions:{minNetWidthsMm:args.minNetWidthsMm,maxChamferMm:args.maxChamferMm,exceptions:args.exceptions}}));
   const point = z.tuple([z.number().finite(),z.number().finite()]);
   register('pcb_track_edit_apply','按改版计划预览毫米走线补丁。仅 apply=true 写入指定 CLI 会话，默认不保存。',

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { orderedCopperLayers, viaCopperLayers } from './topology.mjs';
+import { orderedCopperLayers, padShape, pointInComplexPolygon, viaCopperLayers } from './topology.mjs';
 
 const ref = z.string().trim().min(1);
 const limit = z.number().finite().nonnegative();
@@ -18,16 +18,36 @@ const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
 const center = p => [p.x,p.y];
 const location = ([x,y]) => ({x:round(x),y:round(y)});
 const eps = 1e-6;
+function segPointDist([px,py],[ax,ay],[bx,by]) {
+  const dx=bx-ax, dy=by-ay;
+  const t=Math.max(0,Math.min(1,((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy || 1)));
+  return Math.hypot(px-ax-t*dx,py-ay-t*dy);
+}
 function radii(p) {
   const [kind,w,h] = p.shapeRawMil ?? [];
   const x = Number.isFinite(w) ? w*.0127 : 0;
   return [x,kind === 'CIRCLE' || !Number.isFinite(h) ? x : h*.0127];
 }
+function minPadRadius(p) {
+  const shape = Array.isArray(p.shapeRawMil) ? padShape({...p,rotationDeg:p.rotationDeg ?? 0}) : null;
+  if (shape?.edges) {
+    const c = center(p);
+    return pointInComplexPolygon(c,shape.edges) ? Math.min(...shape.edges.map(e => segPointDist(c,e.start,e.end))) : 0;
+  }
+  if (shape?.radius != null) return shape.radius;
+  if (shape) return Math.min(shape.rx,shape.ry);
+  return Math.min(...radii(p));
+}
 function touches(p,q,width) {
-  const [rx,ry] = radii(p), angle = (p.rotationDeg ?? 0)*Math.PI/180;
+  const shape = Array.isArray(p.shapeRawMil) ? padShape({...p,rotationDeg:p.rotationDeg ?? 0}) : null;
+  if (shape?.edges)
+    return pointInComplexPolygon(q,shape.edges) || shape.edges.some(e => segPointDist(q,e.start,e.end) <= width/2+eps);
+  if (shape?.radius != null) return distance(center(p),q) <= shape.radius+width/2+eps;
+  if (!shape) return distance(center(p),q) <= width/2+eps;
+  const {rx,ry,kind,cr} = shape, angle = (p.rotationDeg ?? 0)*Math.PI/180;
   const dx=q[0]-p.x, dy=q[1]-p.y;
   const x=Math.abs(dx*Math.cos(angle)+dy*Math.sin(angle)), y=Math.abs(dy*Math.cos(angle)-dx*Math.sin(angle));
-  const r = ['CIRCLE','OVAL','ELLIPSE'].includes(p.shapeRawMil?.[0]) ? Math.min(rx,ry) : 0;
+  const r = ['OVAL','ELLIPSE'].includes(kind) ? Math.min(rx,ry) : (cr || 0);
   return Math.hypot(Math.max(0,x-rx+r),Math.max(0,y-ry+r)) <= r+width/2+eps;
 }
 
@@ -204,7 +224,7 @@ export function auditCircuitSemantics(model,options={}) {
         if (!route) continue;
         const tap=tapOnPath(route.path,auto,powerNodes);
         if (!tap) continue;
-        const shared=distance(tap,center(s))-Math.min(...radii(s));
+        const shared=distance(tap,center(s))-minPadRadius(s);
         if (shared>maxKelvinTapOffsetMm+1e-9) findings.push({code:'KELVIN_SENSE_SHARED_POWER_PATH',net,
           shunt,padNumber:s.number,senseReceiver:rx.ref,sharedPowerLengthMm:round(shared),maxKelvinTapOffsetMm,tapLocation:location(tap)});
       }

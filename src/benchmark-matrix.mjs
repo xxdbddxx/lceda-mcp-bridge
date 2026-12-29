@@ -8,12 +8,15 @@ import { isAbsolute,join,relative,sep } from 'node:path';
 import { officialCli } from './adapters/official-cli.mjs';
 import { createBackupCopy,hashDirectory,restoreBackupCopy } from './core/backup.mjs';
 import { boardModel } from './core/board.mjs';
+import { auditCircuitSemantics } from './core/circuit.mjs';
 import { createEditPlan } from './core/edit-guard.mjs';
 import { executeTrackEdit } from './core/edit-executor.mjs';
+import { loadEprj3Project } from './core/eprj3-parser.mjs';
 import { analyzePhysics } from './core/physics.mjs';
 import { auditSilkscreen,executeSilkscreenEdit,planSilkscreenPlacement } from './core/silkscreen.mjs';
 import { planTrackRepairs } from './core/repair.mjs';
 import { evaluateRules } from './core/rules.mjs';
+import { renderDiffSvg } from './core/svg-render.mjs';
 import { analyzeTopology } from './core/topology.mjs';
 
 const limit = 32 * 1024 * 1024;
@@ -349,12 +352,74 @@ function scale(count) {
 }
 
 const sample = join(import.meta.dirname,'../work/phase1/official');
+const ref4Dir = join(import.meta.dirname,'../test/fixtures/reference-4layer-mcu');
+const ref4ProjectFile = 'reference-4layer-mcu.eprj3';
+const ref4Pcb = '4400120044001200';
 const pcb = '31fcc6617aca97ff';
 const projectFile = 'eprj3-example.eprj3';
 const pinned = {
   [projectFile]:'FFA09628574487BF78E8DF9B7921747DAC331D4D0C183CD1F919B68767D5D3CF',
   'pcb/PCB1.epcb2':'1677EE414708664F24042834C198720596552DB914DB84EB6EDE23CC14B973B2',
 };
+
+function applyModelPatch(model,patch) {
+  const delLines = new Set(patch.deleteLineIds ?? []), delVias = new Set(patch.deleteViaIds ?? []);
+  return {...model,
+    lines:model.lines.filter(l => !delLines.has(l.id))
+      .concat((patch.addLines ?? []).map((l,i) => ({...l,id:'repair:line:'+i,locked:false}))),
+    vias:model.vias.filter(v => !delVias.has(v.id))
+      .concat((patch.addVias ?? []).map((v,i) => ({...v,id:'repair:via:'+i,blindRule:null,locked:false})))};
+}
+
+function applySilkMoves(model,plan) {
+  const moves = new Map(plan.proposals.map(p => [p.id,p.after]));
+  return {...model,silkscreen:model.silkscreen.map(a => moves.get(a.id) ?? a)};
+}
+
+async function reference4LayerBenchmark() {
+  const {model,schematic} = await loadEprj3Project(ref4Dir);
+  const rulesBefore = evaluateRules(model).findings.length;
+  const routing = planTrackRepairs(model,{repairNeckdowns:true,relocateViaInPad:true,allowLayerJump:true});
+  const afterRouting = applyModelPatch(model,routing.combinedPatch);
+  const rulesAfter = evaluateRules(afterRouting).findings.length;
+  const viaInPadRelocated = routing.combinedPatch.deleteViaIds?.length ?? 0;
+  const layerJumpViasAdded = (routing.combinedPatch.addVias ?? []).filter(v => v.net === 'GPIO_U1_11').length;
+  const silkscreenBefore = auditSilkscreen(afterRouting).violations.length;
+  const silkPlan = planSilkscreenPlacement(afterRouting);
+  const afterFull = applySilkMoves(afterRouting,silkPlan);
+  const silkscreenAfter = auditSilkscreen(afterFull).violations.length;
+  const pouredMil = model.rawMil.pours.filter(p => p.net === 'GND' && p.layer === 15).map(p => {
+    const [,x,y,w,h] = p.path[0];
+    return {pourPrimitiveId:p.primitiveId,layer:p.layer,fills:[{fill:true,rings:[[x,y,x+w,y,x+w,y-h,x,y-h]]}]};
+  });
+  const physics = analyzePhysics({...model,pouredMil},{
+    differentialPairs:[{posNet:'USB_DP',negNet:'USB_DM',targetOhms:90}],
+  });
+  const usbDiffPairMatched = physics.differentialPairs.filter(p => p.posNet === 'USB_DP' && p.negNet === 'USB_DM').length;
+  const splitPlaneCrossings = physics.findings.filter(f => f.subtype === 'SPLIT_PLANE_CROSSING').length;
+  const decouplingFindings = physics.findings.filter(f => f.ruleId === 'DECOUPLING_LOOP_EXCESS').length;
+  const circuit = auditCircuitSemantics(model,{schematic});
+  const circuitFindings = circuit.findings.length;
+  const diffSvgBytes = Buffer.byteLength(renderDiffSvg(model,afterFull,{layout:'split'}),'utf8');
+  assert.equal(model.copperLayers,4);
+  assert.equal(model.components.length,120);
+  assert.equal(model.pads.length,300);
+  assert.equal(schematic.components.length,120);
+  assert.equal(rulesAfter,0);
+  assert.equal(viaInPadRelocated,1);
+  assert.equal(layerJumpViasAdded,2);
+  assert.equal(silkscreenBefore,16);
+  assert.equal(silkscreenAfter,0);
+  assert.equal(usbDiffPairMatched,1);
+  assert.ok(splitPlaneCrossings >= 1);
+  assert.ok(decouplingFindings >= 1);
+  assert.equal(circuitFindings,2);
+  assert.ok(diffSvgBytes < 140 * 1024);
+  return {copperLayers:model.copperLayers,components:model.components.length,pads:model.pads.length,
+    schematicComponents:schematic.components.length,rulesBefore,rulesAfter,viaInPadRelocated,
+    layerJumpViasAdded,silkscreenBefore,silkscreenAfter,usbDiffPairMatched,splitPlaneCrossings,
+    decouplingFindings,circuitFindings,diffSvgBytes};
+}
 
 async function command(...args) {
   const {stdout} = await promisify(execFile)(process.env.LCEDA_CLI || 'lceda-pro',args,
@@ -364,15 +429,15 @@ async function command(...args) {
   return response.value;
 }
 
-async function activate(sid) {
+async function activate(sid,targetPcb = pcb) {
   const invoke = code => command('invoke','--session',sid,'--timeout','30000','--code',code);
   for (let i = 0; i < 15; i++) {
-    if (await invoke(`return (await eda.dmt_Pcb.getAllPcbsInfo())?.some(p=>p.uuid==="${pcb}") ?? false`) === true) {
-      const active = await invoke(`const tab=await eda.dmt_EditorControl.openDocument("${pcb}");
+    if (await invoke(`return (await eda.dmt_Pcb.getAllPcbsInfo())?.some(p=>p.uuid==="${targetPcb}") ?? false`) === true) {
+      const active = await invoke(`const tab=await eda.dmt_EditorControl.openDocument("${targetPcb}");
         if (!tab) throw Error("NO_TAB");
         await eda.dmt_EditorControl.waitForDocumentReady(tab,10000);
         return (await eda.dmt_SelectControl.getCurrentDocumentInfo()).uuid`);
-      assert.equal(active,pcb);
+      assert.equal(active,targetPcb);
       return;
     }
     await delay(600);
@@ -459,7 +524,7 @@ async function liveScenarios(cli,sid,root,projectDir) {
   const label = silkModel.silkscreen.find(a => a.key === 'Designator' && a.visible && !a.locked);
   assert.ok(label);
   const {id,y,rotationDeg:rotation} = label, x = label.x+.0254;
-  const silkPlan = {documentUuid:pcb,proposals:[{id,after:{...label,x}}],
+  const silkPlan = {schema:'lceda.silkscreen-plan/v1',documentUuid:pcb,proposals:[{id,after:{...label,x}}],
     patch:{allowedAttributeIds:[id],updates:[{id,x,y,rotation}]}};
   const silkBefore = await readDrc();
   let silkscreenDrcDelta;
@@ -499,26 +564,81 @@ async function liveScenarios(cli,sid,root,projectDir) {
   return {baseline,repairAndRebuild,viaAndSilkscreen,drcRollback};
 }
 
-async function liveTempRoot(options) {
+async function liveRef4Scenarios(cli,sid,root,projectDir) {
+  const start = performance.now();
+  await command('invoke','--session',sid,'--timeout','30000','--code',
+    'if (typeof eda.pcb_PrimitivePour?.rebuildAllCopperRegions === "function") await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); else await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer([1,2,15,16]); await eda.pcb_Document.save(); return true;');
+  const readSnapshot = async () => boardModel(await cli.snapshot(sid,ref4Pcb));
+  const readDrc = () => cli.drc(sid,ref4Pcb);
+  const snapStart = performance.now();
+  const before = await readSnapshot();
+  const snapshotMs = performance.now()-snapStart;
+  const topology = analyzeTopology(before);
+  assert.equal(topology.coverage.complete,true);
+  assert.equal(before.components.length,120);
+  assert.equal(before.pads.length,300);
+  const physics = analyzePhysics(before,{differentialPairs:[{posNet:'USB_DP',negNet:'USB_DM',targetOhms:90}]});
+  const usbDiffPairMatched = physics.differentialPairs.filter(p => p.posNet === 'USB_DP' && p.negNet === 'USB_DM').length;
+  const splitPlaneCrossings = physics.findings.filter(f => f.subtype === 'SPLIT_PLANE_CROSSING').length;
+  assert.equal(physics.impedanceStatus,'OK');
+  assert.equal(usbDiffPairMatched,1);
+  assert.ok(splitPlaneCrossings >= 1);
+  const circuitFindings = auditCircuitSemantics(before).findings.length;
+  assert.equal(circuitFindings,2);
+
+  const trackBackup = await createBackupCopy(projectDir,join(root,'track-backup'));
+  const allowedNets = before.nets.filter(n => n.trim());
+  const trackPlan = createEditPlan(before,{...trackBackup,allowedNets,allowedLayers:[1,2,15,16],allowViaChanges:true});
+  const repairs = planTrackRepairs(before,{repairNeckdowns:true,relocateViaInPad:true,allowLayerJump:true,rebuildPours:true});
+  const trackDrcBefore = await readDrc();
+  const trackResult = await executeTrackEdit({plan:trackPlan,patch:repairs.combinedPatch,beforeDrc:trackDrcBefore,
+    readSnapshot,readDrc,applyPatch:p => cli.applyTrackPatch(sid,ref4Pcb,p),
+    rollbackPatch:r => cli.undoTrackPatch(sid,ref4Pcb,r),saveDocument:() => cli.saveDocument(sid,ref4Pcb),
+    apply:true,save:true,rebuildPours:true,runNativeDrc:true,autoRollback:true});
+  assert.equal(trackResult.status,'PASS');
+  assert.ok(trackResult.outcome.deltas.drc.delta <= 0);
+  const afterTrack = await readSnapshot();
+  const rulesAfter = evaluateRules(afterTrack).findings.length;
+  assert.equal(rulesAfter,0);
+
+  const silkBefore = auditSilkscreen(afterTrack).violations.length;
+  const silkPlan = planSilkscreenPlacement(afterTrack);
+  const silkDrcBefore = await readDrc();
+  let silkDrcDelta = 0;
+  const silkResult = await executeSilkscreenEdit({model:afterTrack,plan:silkPlan,apply:true,save:true,
+    readSnapshot,applyPatch:p => cli.applySilkscreenPatch(sid,ref4Pcb,p),
+    rollbackPatch:r => cli.undoSilkscreenPatch(sid,ref4Pcb,r),
+    saveDocument:() => cli.saveDocument(sid,ref4Pcb),runNativeDrc:true,beforeDrc:silkDrcBefore,
+    readDrc:async () => {
+      const drc = await readDrc();
+      silkDrcDelta = drc.total-silkDrcBefore.total;
+      return drc;
+    }});
+  assert.equal(silkResult.status,'PASS',silkResult.error);
+  assert.ok(silkDrcDelta <= 0);
+  const silkAfter = auditSilkscreen(await readSnapshot()).violations.length;
+  assert.equal(silkBefore,16);
+  assert.equal(silkAfter,0);
+  return {snapshotMs,coverageComplete:topology.coverage.complete,usbDiffPairMatched,splitPlaneCrossings,
+    circuitFindings,trackStatus:trackResult.status,rulesAfter,trackDrcDelta:trackResult.outcome.deltas.drc.delta,
+    silkStatus:silkResult.status,silkBefore,silkAfter,silkDrcDelta,totalMs:performance.now()-start};
+}
+
+async function liveTempRoot(options,sourceDir = sample) {
   const parent = await realpath(tmpdir());
   if (options.tempRoot != null) assert.equal(relative(parent,await realpath(options.tempRoot)),'','UNSAFE_TEMP_ROOT');
-  const rel = relative(await realpath(sample),parent);
+  const rel = relative(await realpath(sourceDir),parent);
   assert.ok(rel === '..' || rel.startsWith('..'+sep) || isAbsolute(rel),'UNSAFE_TEMP_ROOT');
   return parent;
 }
 
-export async function runLiveBenchmark(options = {}) {
-  const source = await hashDirectory(sample);
-  assert.equal(source.fileCount,Object.keys(pinned).length,'UNEXPECTED_SAMPLE_FILES');
-  for (const [path,hash] of Object.entries(pinned))
-    assert.equal(source.files.find(f => f.path === path)?.sha256.toUpperCase(),hash,path);
-  const root = await mkdtemp(join(await liveTempRoot(options),'pcbilot-live-'));
+async function openHeadlessClone(cli,sourceDir,projectFileName,targetPcb,tempParent,prefix,expectedSha256) {
+  const root = await mkdtemp(join(tempParent,prefix));
   let sid;
   try {
-    const projectDir = join(root,'project'), file = join(projectDir,projectFile);
-    const clone = await createBackupCopy(sample,projectDir);
-    assert.equal(clone.backupSha256,source.manifestSha256);
-    const cli = officialCli();
+    const projectDir = join(root,'project'), file = join(projectDir,projectFileName);
+    const clone = await createBackupCopy(sourceDir,projectDir);
+    if (expectedSha256) assert.equal(clone.backupSha256,expectedSha256);
     const existing = await command('session','list');
     const opened = await command('open','--headless','--path',file);
     assert.match(opened.sessionId,/^[a-zA-Z0-9_-]{1,128}$/);
@@ -533,13 +653,43 @@ export async function runLiveBenchmark(options = {}) {
       throw Error('UNSAFE_SESSION');
     }
     assert.ok(current,'SESSION_NOT_ALIVE');
-    await activate(sid);
-    return await liveScenarios(cli,sid,root,projectDir);
-  } finally {
+    await activate(sid,targetPcb);
+    return {root,projectDir,sid};
+  } catch (err) {
     try {
       if (sid) await command('session','close','--session',sid);
     } finally { await rm(root,{recursive:true,force:true,maxRetries:5}); }
+    throw err;
   }
+}
+
+export async function runLiveBenchmark(options = {}) {
+  const source = await hashDirectory(sample);
+  assert.equal(source.fileCount,Object.keys(pinned).length,'UNEXPECTED_SAMPLE_FILES');
+  for (const [path,hash] of Object.entries(pinned))
+    assert.equal(source.files.find(f => f.path === path)?.sha256.toUpperCase(),hash,path);
+  const cli = officialCli();
+  const tempParent = await liveTempRoot(options,sample);
+  let results;
+  const twoLayer = await openHeadlessClone(cli,sample,projectFile,pcb,tempParent,'pcbilot-live-',source.manifestSha256);
+  try {
+    results = await liveScenarios(cli,twoLayer.sid,twoLayer.root,twoLayer.projectDir);
+  } finally {
+    try {
+      await command('session','close','--session',twoLayer.sid);
+    } finally { await rm(twoLayer.root,{recursive:true,force:true,maxRetries:5}); }
+  }
+  const ref4TempParent = await liveTempRoot(options,ref4Dir);
+  const ref4Hash = (await hashDirectory(ref4Dir)).manifestSha256;
+  const fourLayer = await openHeadlessClone(cli,ref4Dir,ref4ProjectFile,ref4Pcb,ref4TempParent,'pcbilot-live-ref4-',ref4Hash);
+  try {
+    results.reference4LayerLive = await liveRef4Scenarios(cli,fourLayer.sid,fourLayer.root,fourLayer.projectDir);
+  } finally {
+    try {
+      await command('session','close','--session',fourLayer.sid);
+    } finally { await rm(fourLayer.root,{recursive:true,force:true,maxRetries:5}); }
+  }
+  return results;
 }
 
 export async function runBenchmarkMatrix(options = {}) {
@@ -552,13 +702,14 @@ export async function runBenchmarkMatrix(options = {}) {
     for (const mode of ['raw-cli','diff-only','pcbilot-guarded']) comparison.push(await compare(root,mode));
   } finally { await rm(root,{recursive:true,force:true}); }
   const v1Capabilities = {viaAndLayerJump:await viaAndLayerJump(),physicsAudit:physicsAudit(),silkscreenAdjacency:silkscreenAdjacency()};
-  const report = {v1Capabilities,comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
+  const reference4Layer = await reference4LayerBenchmark();
+  const report = {v1Capabilities,reference4Layer,comparison,denseBoard:await denseBenchmark(),scale:scales.map(scale),cliBufferLimitBytes:limit,
     chunkingPolicy:'Recommend chunking at >= 32 MiB of serialized model JSON. Local CPU and heap measurements exclude CLI transport.'};
   if (options.live === true) report.live = await runLiveBenchmark(options);
   return report;
 }
 
-export function formatMarkdownReport({comparison,denseBoard,v1Capabilities,scale,chunkingPolicy,live}) {
+export function formatMarkdownReport({comparison,denseBoard,v1Capabilities,reference4Layer,scale,chunkingPolicy,live}) {
   const row = (...cells) => '| '+cells.join(' | ')+' |';
   const ms = n => n.toFixed(3);
   const lines = ['# PCBilot benchmark matrix','',
@@ -592,8 +743,21 @@ export function formatMarkdownReport({comparison,denseBoard,v1Capabilities,scale
   if (v1Capabilities) lines.push('','## 1.0.0 Capabilities','',row('Scenario','Measurements'),'|---|---|',
     ...Object.entries(v1Capabilities).map(([name,data]) => row(name,
       Object.entries(data).map(([key,value]) => key+': '+value).join(', '))));
+  if (reference4Layer) {
+    const f = reference4Layer;
+    lines.push('','## Reference 4-Layer MCU Board (120 Components)','',
+      row('Metric','Value'),'|---|---:|',
+      row('Copper layers / Components / Pads',`${f.copperLayers} / ${f.components} / ${f.pads}`),
+      row('Schematic components',f.schematicComponents),
+      row('Track/via rules (before → after)',`${f.rulesBefore} → ${f.rulesAfter}`),
+      row('Via-in-pad relocated / Layer-jump vias added',`${f.viaInPadRelocated} / ${f.layerJumpViasAdded}`),
+      row('Silkscreen violations (before → after)',`${f.silkscreenBefore} → ${f.silkscreenAfter}`),
+      row('USB diff pair / Split crossings / Decoupling findings',`${f.usbDiffPairMatched} / ${f.splitPlaneCrossings} / ${f.decouplingFindings}`),
+      row('Circuit semantics findings',f.circuitFindings),
+      row('Split-diff SVG bytes',f.diffSvgBytes));
+  }
   if (live) {
-    const {baseline:b,repairAndRebuild:r,viaAndSilkscreen:v,drcRollback:u} = live;
+    const {baseline:b,repairAndRebuild:r,viaAndSilkscreen:v,drcRollback:u,reference4LayerLive:f} = live;
     lines.push('','## Live Hardware-in-the-Loop','',
       row('Scenario','Total ms','Native DRC','Measurements'),'|---|---:|---|---|',
       row('baseline',ms(b.totalMs),'Total '+b.drcTotal,
@@ -605,7 +769,9 @@ export function formatMarkdownReport({comparison,denseBoard,v1Capabilities,scale
         v.status+', vias: '+v.createdViaIds.length+', rebuilt layers: '+v.rebuiltPourLayers.join(', ')+
         ', silkscreen: '+v.silkscreenStatus+', DRC Δ '+v.silkscreenDrcDelta)] : []),
       row('drcRollback',ms(u.totalMs),'Δ '+u.drcDelta,
-        `${u.status}, rolled back: ${u.rolledBack}, verified: ${u.rollbackVerified}, saved: ${u.saved}, disk untouched: ${u.diskUntouched}`));
+        `${u.status}, rolled back: ${u.rolledBack}, verified: ${u.rollbackVerified}, saved: ${u.saved}, disk untouched: ${u.diskUntouched}`),
+      ...(f ? [row('reference4LayerLive',ms(f.totalMs),'Δ '+f.trackDrcDelta+' / '+f.silkDrcDelta,
+        `snapshot: ${ms(f.snapshotMs)} ms, coverage complete: ${f.coverageComplete}, tracks: ${f.trackStatus} (rules after: ${f.rulesAfter}), silkscreen: ${f.silkStatus} (${f.silkBefore} → ${f.silkAfter}), USB diff: ${f.usbDiffPairMatched}, split crossings: ${f.splitPlaneCrossings}, circuit findings: ${f.circuitFindings}`)] : []));
   }
   return lines.join('\n');
 }

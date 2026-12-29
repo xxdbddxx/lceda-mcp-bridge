@@ -387,3 +387,44 @@ test('jump sizes follow native defaults and explicit overrides, excluding blind 
       assert.deepEqual({diameter,drill},viaSizeMm ?? {diameter:.55,drill:.25});
   }
 });
+
+test('relocating VIA_IN_SMD_PAD reconnects an off-center annular-ring track on layer 2', () => {
+  const m = board([[0,0],[0,2]]);
+  m.pads = [{...pad(0,0,'A'),layer:1,shapeRawMil:['RECT',40,40]}];
+  m.vias = [{...via(0,0),id:'v_in',net:'A',diameter:.6,drill:.3}];
+  // Layer-2 track ends on the annular ring (x = 0.22 mm), not at the exact center (0, 0).
+  m.lines = [{id:'l2',net:'A',layer:2,width:.2,start:[.22,0],end:[3,0],locked:false}];
+  m.rawMil.polylines = [{primitiveId:'edge',layer:11,path:['R',-100,100,300,200]}];
+  const r = planTrackRepairs(m,{relocateViaInPad:true});
+  assert.deepEqual(r.combinedPatch.deleteViaIds,['v_in']);
+  assert.equal(r.combinedPatch.addVias.length,1);
+  const after = repaired(m,r.combinedPatch);
+  assert.deepEqual(evaluateRules(after).findings,[]);
+  assert.equal(analyzeTopology(after).nets.find(n => n.name === 'A').status,'connected');
+});
+
+test('rebuildPours ignores unlocked rebuilt inner planes during via placement but preserves locked pours', () => {
+  const make = locked => {
+    const m = board([[0,0],[0,2]]);
+    m.copperLayers = 4;
+    m.copperLayerIds = [1,15,16,2];
+    m.nets.push('GND');
+    m.pads = [{...pad(0,0,'A'),layer:1,shapeRawMil:['RECT',40,40]}];
+    m.vias = [{...via(0,0),id:'v_in',net:'A',diameter:.6,drill:.3}];
+    m.lines = [];
+    m.rawMil.polylines = [{primitiveId:'edge',layer:11,path:['R',-100,100,300,200]}];
+    m.rawMil.pours = [{primitiveId:'gnd_plane',net:'GND',layer:15,primitiveLock:locked}];
+    m.pouredMil = [{primitiveId:'fill1',pourPrimitiveId:'gnd_plane',layer:15,
+      fills:[{fill:true,lineWidth:0,rings:[['R',-100,100,300,200]]}]}];
+    return m;
+  };
+  const unlocked = make(false);
+  assert.equal(planTrackRepairs(unlocked,{relocateViaInPad:true}).skipped[0].reason,'CLEARANCE_CONFLICT');
+  const planned = planTrackRepairs(unlocked,{relocateViaInPad:true,rebuildPours:true});
+  assert.equal(planned.pourRebuildRecommended,true);
+  assert.deepEqual(planned.combinedPatch.deleteViaIds,['v_in']);
+  assert.equal(planned.combinedPatch.addVias.length,1);
+  const locked = make(true);
+  assert.equal(planTrackRepairs(locked,{relocateViaInPad:true,rebuildPours:true}).skipped[0].reason,'CLEARANCE_CONFLICT');
+  assert.throws(() => planTrackRepairs(unlocked,{rebuildPours:'yes'}),/INVALID_REPAIR_OPTIONS/);
+});

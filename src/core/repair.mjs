@@ -33,11 +33,12 @@ function paths([a,b],chamfer,tol) {
     .map(p => p.filter((q,i) => !i || i === 3 || (dist(q,a) > tol && dist(q,b) > tol)));
 }
 
-function pointDistance([x,y],{start:[a,b],end:[u,v]}) {
+function closestPoint([x,y],{start:[a,b],end:[u,v]}) {
   const dx = u-a, dy = v-b;
   const t = Math.max(0,Math.min(1,((x-a)*dx+(y-b)*dy)/(dx*dx+dy*dy) || 0));
-  return Math.hypot(x-a-t*dx,y-b-t*dy);
+  return [a+t*dx,b+t*dy];
 }
+const pointDistance = (p,l) => dist(p,closestPoint(p,l));
 function segmentDistance(a,b) {
   function straddles({start:[x,y],end:[u,v]},l) {
     const cross = ([i,j]) => (u-x)*(j-y)-(v-y)*(i-x);
@@ -230,25 +231,30 @@ function obstacleIndex(model,multi,deleted,ordered) {
     }
     return true;
   }
-  function addPouredCopper() {
-    const nets = new Map(model.rawMil.pours.map(p => [p.primitiveId,p.net]));
-    for (const part of model.pouredMil ?? []) for (const f of part.fills ?? []) {
-      const net = nets.get(part.pourPrimitiveId), r = mm(f.lineWidth ?? 0)/2;
-      const boundary = (f.rings ?? []).flatMap(path => {
-        const points = rawPoints({path});
-        if (f.fill && points.length && dist(points[0],points.at(-1))) points.push(points[0]);
-        return edges(points);
-      });
-      if (!boundary.length) continue;
-      if (!f.fill) {
-        for (const edge of boundary) stroke(edge,r,part.layer,net);
-        continue;
+  function addPouredCopper(ignoreRebuildable = false) {
+    const poursById = new Map(model.rawMil.pours.map(p => [p.primitiveId,p]));
+    for (const part of model.pouredMil ?? []) {
+      const parent = poursById.get(part.pourPrimitiveId);
+      if (ignoreRebuildable && parent && !parent.primitiveLock && !parent.locked) continue;
+      const net = parent?.net;
+      for (const f of part.fills ?? []) {
+        const r = mm(f.lineWidth ?? 0)/2;
+        const boundary = (f.rings ?? []).flatMap(path => {
+          const points = rawPoints({path});
+          if (f.fill && points.length && dist(points[0],points.at(-1))) points.push(points[0]);
+          return edges(points);
+        });
+        if (!boundary.length) continue;
+        if (!f.fill) {
+          for (const edge of boundary) stroke(edge,r,part.layer,net);
+          continue;
+        }
+        const bounds = boundary.reduce(([x,y,u,v],{start:[a,b]}) =>
+          [Math.min(x,a-r),Math.min(y,b-r),Math.max(u,a+r),Math.max(v,b+r)],
+          [Infinity,Infinity,-Infinity,-Infinity]);
+        insert(part.layer,net,{bounds,distance:l => pointInComplexPolygon(l.start,boundary) ? 0 :
+          boundary.reduce((d,e) => Math.min(d,segmentDistance(l,e)-r),Infinity)});
       }
-      const bounds = boundary.reduce(([x,y,u,v],{start:[a,b]}) =>
-        [Math.min(x,a-r),Math.min(y,b-r),Math.max(u,a+r),Math.max(v,b+r)],
-        [Infinity,Infinity,-Infinity,-Infinity]);
-      insert(part.layer,net,{bounds,distance:l => pointInComplexPolygon(l.start,boundary) ? 0 :
-        boundary.reduce((d,e) => Math.min(d,segmentDistance(l,e)-r),Infinity)});
     }
   }
   return {clear,addLine,addVia,removedVias,addPouredCopper};
@@ -383,8 +389,8 @@ function* sites([x,y],bounds,offset,step,rings) {
   }
 }
 
-function viaSearch(model,index,layers,gap,opts) {
-  index.addPouredCopper();
+function viaSearch(model,index,layers,gap,opts,rebuildPours = false) {
+  index.addPouredCopper(rebuildPours);
   const native = model.designRules?.defaultDrillClearanceMm;
   const different = opts.minDrillClearanceMm ?? (positive(native) ? native : .25);
   const same = opts.sameNetMinDrillClearanceMm ?? .2;
@@ -469,8 +475,8 @@ export function planTrackRepairs(model,options = {}) {
         !positive(viaSizeMm.drill) || !positive(viaSizeMm.diameter) || viaSizeMm.diameter <= viaSizeMm.drill))) invalid();
   const baseline = model.designRules?.defaultClearanceMm;
   const fallback = options.ruleOptions?.minClearanceMm === undefined && positive(baseline) ? baseline : .2;
-  const {repairNeckdowns = false,allowedNets,clearanceMm = fallback,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
-  if (typeof repairNeckdowns !== 'boolean' || !positive(searchMarginMm) || !positive(gridStepMm) || !plain(ruleOptions) || !Number.isFinite(clearanceMm) || clearanceMm <= 0 ||
+  const {repairNeckdowns = false,rebuildPours = false,allowedNets,clearanceMm = fallback,chamferMm = 0.3,searchMarginMm = 2.5,gridStepMm = 0.2,ruleOptions = {}} = options;
+  if (typeof repairNeckdowns !== 'boolean' || typeof rebuildPours !== 'boolean' || !positive(searchMarginMm) || !positive(gridStepMm) || !plain(ruleOptions) || !Number.isFinite(clearanceMm) || clearanceMm <= 0 ||
       !Number.isFinite(chamferMm) || chamferMm < 0 || chamferMm > (ruleOptions.maxChamferMm ?? 0.4) ||
       (allowedNets !== undefined && (!Array.isArray(allowedNets) ||
         [...allowedNets].some(n => typeof n !== 'string' || !n.trim())))) invalid();
@@ -490,7 +496,7 @@ export function planTrackRepairs(model,options = {}) {
   const proposals = [], skipped = [], deleted = new Set();
   const slices = sliceIndex(model,topology), index = obstacleIndex(model,multiLayerId,deleted,orderedCopperLayers(model,topology.copperLayerIds));
   const layers = topology.copperLayerIds.slice().sort((a,b) => a-b);
-  const search = (relocateViaInPad || allowLayerJump) && viaSearch(model,index,layers,clearanceMm,ruleOptions);
+  const search = (relocateViaInPad || allowLayerJump) && viaSearch(model,index,layers,clearanceMm,ruleOptions,rebuildPours);
   const reservedIds = new Set([...model.vias,...model.pads].map(v => v.id));
   const pours = new Set(model.rawMil.pours.map(p => p.layer));
   let next = 0;
@@ -554,16 +560,27 @@ export function planTrackRepairs(model,options = {}) {
       if (v?.locked) { skip('LOCKED_VIA'); continue; }
       if (!v || v.viaType !== 0 || v.blindRule || !pad || !layers.includes(layer) || !positive(v.drill) ||
           !(v.diameter > v.drill)) { skip('CLEARANCE_CONFLICT'); continue; }
-      const start = center(v), connected = current.lines.filter(l => layers.includes(l.layer) &&
-        pointDistance(start,l) <= tol);
+      const start = center(v), connected = current.lines.filter(l => l.net === net && layers.includes(l.layer) &&
+        pointDistance(start,l) <= (v.diameter+l.width)/2+tol);
       const width = connected.length ? Math.min(...connected.map(l => l.width)) :
         model.designRules?.defaultTrackWidthMm?.preferred ?? .254;
       const fan = [...new Set([layer,...connected.map(l => l.layer)])].sort((a,b) => a-b);
+      const maxChamfer = ruleOptions?.maxChamferMm ?? .4;
+      const bridges = connected.flatMap(l => {
+        const q = closestPoint(start,l);
+        if (dist(q,start) <= tol) return [];
+        if (Math.min(Math.abs(q[0]-start[0]),Math.abs(q[1]-start[1])) > tol && dist(q,start) > maxChamfer) {
+          const elbow = [q[0],start[1]];
+          return [{net,layer:l.layer,width:l.width,start:q,end:elbow},
+            {net,layer:l.layer,width:l.width,start:elbow,end:start}];
+        }
+        return [{net,layer:l.layer,width:l.width,start:q,end:start}];
+      });
       let moved = false;
       for (const end of sites(start,padObstacle(pad).bounds,v.diameter/2+clearanceMm,gridStepMm,2)) {
         const via = {net,x:end[0],y:end[1],drill:v.drill,diameter:v.diameter,viaType:0};
         if (!search.safe(via,v.id)) continue;
-        const addLines = fan.map(layer => ({net,layer,width,start,end}));
+        const addLines = [...bridges,...fan.map(layer => ({net,layer,width,start,end}))];
         if (tryViaEdit([],addLines,[via],[v.id])) { moved = true; break; }
       }
       if (!moved) skip('CLEARANCE_CONFLICT');

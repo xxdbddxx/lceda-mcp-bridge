@@ -99,3 +99,35 @@ test('bottom text ignores top pads and text, but respects plated slots and fixed
   assert.equal(plan.patch.updates[0].fontSize,.45);
   assert.equal(plan.patch.updates[0].lineWidth,.07);
 });
+
+test('silkscreen entrypoints validate board model, options, plan schema, callbacks and NO_OP save behavior',async () => {
+  const m = arrayBoard();
+  for (const bad of [null,{}, {schema:'wrong'}]) {
+    assert.throws(() => auditSilkscreen(bad),/INVALID_BOARD_MODEL/);
+    assert.throws(() => planSilkscreenPlacement(bad),/INVALID_BOARD_MODEL/);
+  }
+  for (const opts of [null,[],{padClearanceMm:-0.1},{drillClearanceMm:NaN},{maxAdjacencyMm:0},{unknown:true}]) {
+    assert.throws(() => auditSilkscreen(m,opts),/INVALID_SILKSCREEN_OPTIONS/);
+    assert.throws(() => planSilkscreenPlacement(m,opts),/INVALID_SILKSCREEN_OPTIONS/);
+  }
+  const plan = planSilkscreenPlacement(m);
+  await assert.rejects(executeSilkscreenEdit({model:m,plan:{...plan,schema:'wrong'},apply:true}),/INVALID_SILKSCREEN_PLAN/);
+  await assert.rejects(executeSilkscreenEdit({model:m,plan,apply:true}),/INVALID_EDIT_CALLBACKS/);
+  await assert.rejects(executeSilkscreenEdit({model:m,plan,apply:true,save:true,
+    readSnapshot:async () => m,applyPatch:async () => ({})}),/INVALID_EDIT_CALLBACKS/);
+  let drcReads = 0;
+  const drifted = {...m,lines:[{id:'x',net:'N',layer:1,width:.2,start:[0,0],end:[1,0],locked:false}]};
+  const blocked = await executeSilkscreenEdit({model:m,plan,apply:true,runNativeDrc:true,
+    readSnapshot:async () => drifted,applyPatch:async () => ({}),
+    readDrc:async () => { drcReads++; return {total:0}; }});
+  assert.equal(blocked.status,'BLOCKED');
+  assert.equal(blocked.blockedReasons[0].code,'BASELINE_DRIFT');
+  assert.equal(drcReads,0);
+  let saves = 0;
+  const noopPlan = {...plan,proposals:[],patch:{allowedAttributeIds:[],updates:[]}};
+  const noop = await executeSilkscreenEdit({model:m,plan:noopPlan,apply:true,save:true,
+    readSnapshot:async () => m,saveDocument:async () => { saves++; }});
+  assert.equal(noop.status,'NO_OP');
+  assert.equal(noop.saved,false);
+  assert.equal(saves,0);
+});
